@@ -1,17 +1,46 @@
-//
-//  FreefallApp.swift
-//  Freefall
-//
-//  Created by Kaustav Paul on 20/12/26.
-//
-
+import AppKit
 import SwiftUI
 
 @main
 struct FreefallApp: App {
+    @State private var appState = AppState.shared
+
     var body: some Scene {
-        WindowGroup {
-            ContentView()
+        WindowGroup(id: "main") {
+            RootView(appState: appState)
+                .frame(minWidth: 880, minHeight: 580)
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+                    appState.shutdown()
+                }
         }
+        .windowStyle(.hiddenTitleBar)
+        .defaultSize(width: 980, height: 640)
+
+        MenuBarExtra("Freefall", systemImage: "waveform") {
+            MenuBarView(appState: appState)
+        }
+        .menuBarExtraStyle(.window)
+    }
+}
+
+struct RootView: View {
+    @Bindable var appState: AppState
+
+    var body: some View {
+        Group {
+            switch appState.onboardingStep {
+            case .welcome:
+                WelcomeView {
+                    appState.onboardingStep = .permissions
+                }
+            case .permissions:
+                PermissionsView(appState: appState) {
+                    appState.completePermissions()
+                }
+            case .ready:
+                MainShellView(appState: appState)
+            }
+        }
+        .preferredColorScheme(.dark)
     }
 }

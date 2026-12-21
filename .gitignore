@@ -1,0 +1,28 @@
+# Xcode / macOS build artifacts
+.derivedData/
+build/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+*.moved-aside
+*.pbxuser
+*.mode1v3
+*.mode2v3
+*.perspectivev3
+*.dmg
+.DS_Store
+
+# Local Python sidecar environment & caches
+.venv/
+venv/
+Sidecar/.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# Downloaded model weights
+Models/
+*.safetensors
+*.gguf
+*.ckpt
