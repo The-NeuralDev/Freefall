@@ -107,43 +107,6 @@ struct MainShellView: View {
 
             Spacer()
 
-            // Quick Mode Toggle Card
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 8) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Ultra-Low-Latency\nNative Audio")
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(FreefallTheme.textPrimary)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    Spacer(minLength: 4)
-                    Toggle(
-                        "",
-                        isOn: Binding(
-                            get: { appState.isUltraLowLatencyNativeAudioEnabled },
-                            set: { appState.isUltraLowLatencyNativeAudioEnabled = $0 }
-                        )
-                    )
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
-                    .labelsHidden()
-                    .disabled(appState.isEngineBusy)
-                }
-
-                Text(
-                    appState.isUltraLowLatencyNativeAudioEnabled
-                        ? "LFM2.5-Audio-1.5B · ~1.5 GB direct S2S"
-                        : "Qwen3.5-9B Abliterated + Kokoro"
-                )
-                .font(.system(size: 10.5, design: .monospaced))
-                .foregroundStyle(FreefallTheme.textTertiary)
-                .lineLimit(2)
-            }
-            .padding(12)
-            .studioCard(cornerRadius: 12)
-            .padding(.horizontal, 12)
-            .padding(.bottom, 10)
-
             // Floating Orb toggle + Hardware footer
             VStack(spacing: 8) {
                 Button {

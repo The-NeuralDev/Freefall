@@ -38,16 +38,8 @@ final class AppState {
     var selectedSection: AppSection = .conversation
 
     // Voice & model configuration (persisted)
-    var voiceMode: VoiceMode {
-        didSet { UserDefaults.standard.set(voiceMode.rawValue, forKey: Keys.voiceMode) }
-    }
-
     var selectedLLMModel: String {
         didSet { UserDefaults.standard.set(selectedLLMModel, forKey: Keys.llmModel) }
-    }
-
-    var selectedNativeModel: String {
-        didSet { UserDefaults.standard.set(selectedNativeModel, forKey: Keys.nativeModel) }
     }
 
     var selectedVoiceID: String {
@@ -73,15 +65,6 @@ final class AppState {
         didSet {
             UserDefaults.standard.set(endOfTurnSilenceMs, forKey: Keys.endOfTurnSilenceMs)
             voice.audioEngine.endOfTurnSilenceMs = endOfTurnSilenceMs
-        }
-    }
-
-    var isUltraLowLatencyNativeAudioEnabled: Bool {
-        get { voiceMode == .nativeAudio }
-        set {
-            let target: VoiceMode = newValue ? .nativeAudio : .smartUncensored
-            guard target != voiceMode else { return }
-            Task { await voice.switchMode(target) }
         }
     }
 
@@ -113,9 +96,7 @@ final class AppState {
 
     private enum Keys {
         static let onboardingStep = "freefall.onboardingStep"
-        static let voiceMode = "freefall.voiceMode"
         static let llmModel = "freefall.llmModel"
-        static let nativeModel = "freefall.nativeModel"
         static let voiceID = "freefall.voiceID"
         static let speechSpeed = "freefall.speechSpeed"
         static let systemPrompt = "freefall.systemPrompt"
@@ -134,14 +115,8 @@ final class AppState {
         onboardingStep = defaults.string(forKey: Keys.onboardingStep)
             .flatMap(OnboardingStep.init(rawValue:)) ?? .welcome
 
-        voiceMode = defaults.string(forKey: Keys.voiceMode)
-            .flatMap(VoiceMode.init(rawValue:)) ?? .smartUncensored
-
         selectedLLMModel = defaults.string(forKey: Keys.llmModel)
             ?? LLMModelOption.defaults[0].id
-
-        selectedNativeModel = defaults.string(forKey: Keys.nativeModel)
-            ?? NativeModelOption.defaults[0].id
 
         selectedVoiceID = defaults.string(forKey: Keys.voiceID)
             ?? "af_heart"
@@ -212,12 +187,12 @@ final class AppState {
         Task {
             if !voice.sidecar.isVenvInstalled {
                 selectedSection = .models
-                await setupEngineAndLoadActiveMode()
+                await setupEngineAndLoadModels()
                 guard voice.sidecar.lastHealth?.ready == true else { return }
             }
             if voice.sidecar.lastHealth?.ready != true {
                 selectedSection = .models
-                await voice.ensureModeLoaded(voiceMode)
+                await voice.ensureModelsLoaded()
                 guard voice.sidecar.lastHealth?.ready == true else { return }
             }
             isSessionActive = true
@@ -276,12 +251,12 @@ final class AppState {
         statusMessage = "Copied setup command to clipboard."
     }
 
-    func setupEngineAndLoadActiveMode() async {
+    func setupEngineAndLoadModels() async {
         if isSessionActive { stopSession() }
         statusMessage = ""
         await voice.sidecar.runOneClickSetup { [weak self] in
             guard let self else { return }
-            await self.voice.ensureModeLoaded(self.voiceMode)
+            await self.voice.ensureModelsLoaded()
         }
     }
 

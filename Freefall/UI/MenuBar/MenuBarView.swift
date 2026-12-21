@@ -19,7 +19,7 @@ struct MenuBarView: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Freefall")
                         .font(.system(size: 13, weight: .semibold))
-                    Text(appState.voiceMode.title)
+                    Text("Smart Uncensored")
                         .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
                 }
@@ -27,25 +27,6 @@ struct MenuBarView: View {
                 Text(appState.orbState.shortLabel)
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundStyle(.secondary)
-            }
-
-            Divider()
-
-            HStack {
-                Text("Ultra-Low-Latency Native Audio")
-                    .font(.system(size: 11.5, weight: .medium))
-                Spacer()
-                Toggle(
-                    "",
-                    isOn: Binding(
-                        get: { appState.isUltraLowLatencyNativeAudioEnabled },
-                        set: { appState.isUltraLowLatencyNativeAudioEnabled = $0 }
-                    )
-                )
-                .toggleStyle(.switch)
-                .controlSize(.small)
-                .labelsHidden()
-                .disabled(appState.isEngineBusy)
             }
 
             Divider()

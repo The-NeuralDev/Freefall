@@ -33,8 +33,20 @@ final class SidecarSupervisor {
     private var inventoryPollTask: Task<Void, Never>?
     private var startTask: Task<Void, Never>?
 
+    /// All models occupying disk space inside `models/` (complete models plus any idle partial leftovers),
+    /// sorted largest-first so the Cache popover matches real disk usage.
+    var cachedInventoryItems: [ModelInventoryItem] {
+        modelInventory.values
+            .filter { $0.downloaded || (!$0.downloading && ($0.sizeMB > 0 || $0.downloadedMB > 0)) }
+            .sorted { cachedSizeMB(for: $0) > cachedSizeMB(for: $1) }
+    }
+
+    func cachedSizeMB(for item: ModelInventoryItem) -> Double {
+        item.downloaded ? item.sizeMB : max(item.sizeMB, item.downloadedMB)
+    }
+
     var totalCachedMB: Double {
-        modelInventory.values.filter(\.downloaded).reduce(0) { $0 + $1.sizeMB }
+        cachedInventoryItems.reduce(0) { $0 + cachedSizeMB(for: $1) }
     }
 
     var activeDownloadCount: Int {
@@ -45,9 +57,7 @@ final class SidecarSupervisor {
         "lukey03/Qwen3.5-9B-abliterated-MLX-4bit",
         "mlx-community/Qwen3-8B-abliterated-v2-mxfp4",
         "mlx-community/parakeet-tdt-0.6b-v3",
-        "mlx-community/Kokoro-82M-bf16",
-        "mlx-community/LFM2.5-Audio-1.5B-5bit",
-        "mlx-community/LFM2.5-Audio-1.5B-bf16"
+        "mlx-community/Kokoro-82M-bf16"
     ]
 
     var baseURL: URL? {
@@ -77,37 +87,50 @@ final class SidecarSupervisor {
         modelInventory[modelID] ?? ModelInventoryItem(id: modelID, downloaded: false, sizeMB: 0, downloading: false, error: "")
     }
 
+    var modelsDirectory: URL? {
+        guard let dir = sidecarDirectory ?? locateSidecarDirectory() else { return nil }
+        return dir.deletingLastPathComponent().appendingPathComponent("models", isDirectory: true)
+    }
+
+    private func modelDirectory(for modelID: String) -> URL? {
+        guard let root = modelsDirectory else { return nil }
+        let parts = modelID.split(separator: "/").map(String.init).filter { !$0.isEmpty && $0 != "." && $0 != ".." }
+        return parts.reduce(root) { $0.appendingPathComponent($1, isDirectory: true) }
+    }
+
     func refreshLocalModelInventory() {
         let fm = FileManager.default
-        let hub = fm.homeDirectoryForCurrentUser.appendingPathComponent(".cache/huggingface/hub")
         if let attrs = try? fm.attributesOfFileSystem(forPath: fm.homeDirectoryForCurrentUser.path),
            let free = attrs[.systemFreeSize] as? Int64 {
             freeDiskGB = Double(free) / 1_073_741_824.0
         }
         var updated: [String: ModelInventoryItem] = [:]
         for id in Self.knownModels {
-            let repoDir = hub.appendingPathComponent("models--" + id.replacingOccurrences(of: "/", with: "--"))
-            var seen = Set<String>()
             var totalBytes: Int64 = 0
             var incompleteBytes: Int64 = 0
             var hasWeights = false
-            if fm.fileExists(atPath: repoDir.path),
-               let enumerator = fm.enumerator(at: repoDir, includingPropertiesForKeys: nil) {
+            var hasIncomplete = false
+            if let repoDir = modelDirectory(for: id),
+               fm.fileExists(atPath: repoDir.path),
+               let enumerator = fm.enumerator(at: repoDir, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey]) {
+                let cachePrefix = repoDir.appendingPathComponent(".cache").path
                 for case let url as URL in enumerator {
                     let name = url.lastPathComponent
                     if name.hasSuffix(".incomplete") {
+                        hasIncomplete = true
                         if let attrs = try? fm.attributesOfItem(atPath: url.path),
                            let sz = attrs[.size] as? Int64 {
                             incompleteBytes += sz
                         }
                         continue
                     }
-                    let resolved = url.resolvingSymlinksInPath()
+                    let path = url.path
+                    if path == cachePrefix || path.hasPrefix(cachePrefix + "/") {
+                        continue
+                    }
                     var isDir: ObjCBool = false
-                    guard fm.fileExists(atPath: resolved.path, isDirectory: &isDir), !isDir.boolValue else { continue }
-                    guard !seen.contains(resolved.path) else { continue }
-                    seen.insert(resolved.path)
-                    if let attrs = try? fm.attributesOfItem(atPath: resolved.path),
+                    guard fm.fileExists(atPath: path, isDirectory: &isDir), !isDir.boolValue else { continue }
+                    if let attrs = try? fm.attributesOfItem(atPath: path),
                        let sz = attrs[.size] as? Int64 {
                         totalBytes += sz
                         if name.hasSuffix(".safetensors") || sz > 20 * 1024 * 1024 {
@@ -117,16 +140,19 @@ final class SidecarSupervisor {
                 }
             }
             let prev = modelInventory[id]
+            let isComplete = hasWeights && !hasIncomplete
+            let isDownloading = prev?.downloading ?? false
             let sizeMB = Double(totalBytes) / (1024.0 * 1024.0)
             let dlMB = Double(totalBytes + incompleteBytes) / (1024.0 * 1024.0)
             updated[id] = ModelInventoryItem(
                 id: id,
-                downloaded: hasWeights,
+                downloaded: isComplete && !isDownloading,
                 sizeMB: sizeMB,
-                downloadedMB: dlMB,
+                downloadedMB: isDownloading ? (prev?.downloadedMB ?? 0) : dlMB,
                 totalMB: prev?.totalMB ?? 0,
-                progress: hasWeights ? 1.0 : (prev?.progress ?? 0),
-                downloading: prev?.downloading ?? false,
+                progress: isComplete && !isDownloading ? 1.0 : (prev?.progress ?? 0),
+                downloading: isDownloading,
+                speedMBps: isDownloading ? (prev?.speedMBps ?? 0) : 0,
                 error: prev?.error ?? ""
             )
         }
@@ -155,6 +181,9 @@ final class SidecarSupervisor {
                 dict[item.id] = item
             }
             modelInventory = dict
+            if dict.values.contains(where: { $0.downloading }) && inventoryPollTask == nil {
+                startInventoryPolling()
+            }
         } catch {
             refreshLocalModelInventory()
         }
@@ -182,10 +211,11 @@ final class SidecarSupervisor {
             id: modelID,
             downloaded: prev.downloaded,
             sizeMB: prev.sizeMB,
-            downloadedMB: prev.downloadedMB,
+            downloadedMB: 0,
             totalMB: prev.totalMB,
-            progress: max(0.01, prev.progress),
+            progress: 0,
             downloading: true,
+            speedMBps: 0,
             error: ""
         )
 
@@ -243,6 +273,48 @@ final class SidecarSupervisor {
         }
     }
 
+    func cancelDownload(_ modelID: String) async {
+        let prev = inventoryItem(for: modelID)
+        modelInventory[modelID] = ModelInventoryItem(
+            id: modelID,
+            downloaded: prev.downloaded,
+            sizeMB: prev.sizeMB,
+            downloadedMB: prev.downloadedMB,
+            totalMB: prev.totalMB,
+            progress: prev.downloaded ? 1.0 : 0,
+            downloading: false,
+            error: ""
+        )
+        guard let body = try? JSONSerialization.data(withJSONObject: ["model_id": modelID]),
+              let req = authorizedRequest(path: "/v1/models/cancel", method: "POST", body: body, timeout: 15) else {
+            refreshLocalModelInventory()
+            return
+        }
+        appendLog("Stopping download: \(modelID)…")
+        do {
+            let (data, _) = try await URLSession.shared.data(for: req)
+            if let decoded = try? JSONDecoder().decode(ModelInventoryResponse.self, from: data) {
+                var dict: [String: ModelInventoryItem] = [:]
+                for item in decoded.models { dict[item.id] = item }
+                modelInventory = dict
+            } else {
+                refreshLocalModelInventory()
+            }
+            appendLog("Stopped download: \(modelID)")
+        } catch {
+            appendLog("ERROR stopping download for \(modelID): \(error.localizedDescription)")
+            refreshLocalModelInventory()
+        }
+    }
+
+    func clearAllCachedModels() async {
+        let targets = cachedInventoryItems.map(\.id)
+        for id in targets {
+            await deleteModel(id)
+        }
+        await refreshModelInventory()
+    }
+
     func deleteModel(_ modelID: String) async {
         if baseURL != nil,
            let body = try? JSONSerialization.data(withJSONObject: ["model_id": modelID]),
@@ -265,32 +337,14 @@ final class SidecarSupervisor {
 
         // Direct local delete when sidecar isn't running
         let fm = FileManager.default
-        let hub = fm.homeDirectoryForCurrentUser.appendingPathComponent(".cache/huggingface/hub")
-        let repoDir = hub.appendingPathComponent("models--" + modelID.replacingOccurrences(of: "/", with: "--"))
-        if fm.fileExists(atPath: repoDir.path) {
+        if let repoDir = modelDirectory(for: modelID), fm.fileExists(atPath: repoDir.path) {
             try? fm.removeItem(at: repoDir)
-        }
-        // Prune unreferenced shared Xet blobs
-        var referenced = Set<String>()
-        if let entries = try? fm.contentsOfDirectory(at: hub, includingPropertiesForKeys: nil) {
-            for entry in entries where entry.lastPathComponent.hasPrefix("models--") {
-                if let enumerator = fm.enumerator(at: entry, includingPropertiesForKeys: nil) {
-                    for case let url as URL in enumerator {
-                        let vals = try? url.resourceValues(forKeys: [.isSymbolicLinkKey])
-                        if vals?.isSymbolicLink == true {
-                            referenced.insert(url.resolvingSymlinksInPath().path)
-                        }
-                    }
-                }
-            }
-        }
-        let blobsDir = hub.appendingPathComponent("blobs")
-        if fm.fileExists(atPath: blobsDir.path),
-           let enumerator = fm.enumerator(at: blobsDir, includingPropertiesForKeys: [.isRegularFileKey]) {
-            for case let url as URL in enumerator {
-                let vals = try? url.resourceValues(forKeys: [.isRegularFileKey])
-                if vals?.isRegularFile == true && !referenced.contains(url.resolvingSymlinksInPath().path) {
-                    try? fm.removeItem(at: url)
+            if let root = modelsDirectory {
+                let parent = repoDir.deletingLastPathComponent()
+                if parent.standardizedFileURL != root.standardizedFileURL,
+                   let items = try? fm.contentsOfDirectory(atPath: parent.path),
+                   items.isEmpty {
+                    try? fm.removeItem(at: parent)
                 }
             }
         }
@@ -301,13 +355,14 @@ final class SidecarSupervisor {
     private func startInventoryPolling() {
         inventoryPollTask?.cancel()
         inventoryPollTask = Task { @MainActor [weak self] in
+            defer { self?.inventoryPollTask = nil }
             while let self, !Task.isCancelled {
                 await self.refreshModelInventory()
                 let stillDownloading = self.modelInventory.values.contains { $0.downloading }
                 if !stillDownloading {
                     break
                 }
-                try? await Task.sleep(for: .seconds(1.5))
+                try? await Task.sleep(for: .milliseconds(350))
             }
         }
     }
@@ -488,6 +543,7 @@ final class SidecarSupervisor {
         var env = ProcessInfo.processInfo.environment
         env["FREEFALL_TOKEN"] = authToken
         env["FREEFALL_PARENT_PID"] = "\(getpid())"
+        env["FREEFALL_MODELS_DIR"] = dir.deletingLastPathComponent().appendingPathComponent("models").path
         env["PYTHONUNBUFFERED"] = "1"
         proc.environment = env
 

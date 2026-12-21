@@ -1,14 +1,10 @@
 """
 Freefall Local MLX Voice Sidecar
 
-Serves two local-only voice modes on 127.0.0.1 with bearer token auth:
-  1. smart_uncensored (default, recommended for M3/M4 16GB):
-       STT (Parakeet TDT 0.6B v3 MLX)
-       -> Uncensored LLM (Qwen3.5-9B-abliterated-MLX-4bit or Qwen3-8B-abliterated)
-       -> Streaming TTS (Kokoro-82M-bf16, 24 kHz PCM int16)
-  2. native_audio (Ultra-Low-Latency Native Audio toggle):
-       Direct Audio-In -> Audio-Out via LFM2.5-Audio-1.5B-5bit (MLX)
-       emitting interleaved text deltas + 24 kHz PCM int16 chunks.
+Serves the local-only Smart Uncensored voice stack on 127.0.0.1 with bearer token auth:
+  STT (Parakeet TDT 0.6B v3 MLX)
+  -> Uncensored LLM (Qwen3.5-9B-abliterated-MLX-4bit or Qwen3-8B-abliterated)
+  -> Streaming TTS (Kokoro-82M-bf16, 24 kHz PCM int16)
 
 Strictly binds to loopback (127.0.0.1). No outbound traffic except explicit
 Hugging Face model download/loading.
@@ -25,6 +21,7 @@ import json
 import os
 import re
 import signal
+import subprocess
 import sys
 import tempfile
 import threading
@@ -34,7 +31,6 @@ from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator, Dict, List, Optional
 
 import numpy as np
-import soundfile as sf
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
@@ -55,8 +51,9 @@ DEFAULT_LLM_MODEL = os.environ.get(
 DEFAULT_TTS_MODEL = os.environ.get(
     "FREEFALL_TTS_MODEL", "mlx-community/Kokoro-82M-bf16"
 )
-DEFAULT_NATIVE_MODEL = os.environ.get(
-    "FREEFALL_NATIVE_MODEL", "mlx-community/LFM2.5-Audio-1.5B-5bit"
+MODELS_DIR = os.environ.get(
+    "FREEFALL_MODELS_DIR",
+    os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "models"),
 )
 
 KNOWN_MODELS = [
@@ -64,8 +61,6 @@ KNOWN_MODELS = [
     "mlx-community/Qwen3-8B-abliterated-v2-mxfp4",
     "mlx-community/parakeet-tdt-0.6b-v3",
     "mlx-community/Kokoro-82M-bf16",
-    "mlx-community/LFM2.5-Audio-1.5B-5bit",
-    "mlx-community/LFM2.5-Audio-1.5B-bf16",
 ]
 
 KOKORO_VOICES = [
@@ -120,7 +115,6 @@ class CancelRegistry:
 class ModelManager:
     def __init__(self) -> None:
         self.lock = threading.RLock()
-        self.mode: str = "smart_uncensored"
         self.loading: bool = False
         self.loading_stage: str = ""
         self.last_error: str = ""
@@ -134,14 +128,8 @@ class ModelManager:
         self.llm_tokenizer: Any = None
         self.tts_model: Any = None
 
-        # Native Audio (LFM2.5-Audio)
-        self.native_model_id: str = DEFAULT_NATIVE_MODEL
-        self.native_model: Any = None
-        self.native_processor: Any = None
-
-        # Conversation history (shared lightweight text turns for Smart mode)
+        # Conversation history
         self.history: List[Dict[str, str]] = []
-        self.native_chat: Any = None
         self.last_memory_mb: float = 0.0
 
     def _clear_mlx_cache(self) -> None:
@@ -164,14 +152,6 @@ class ModelManager:
             self._clear_mlx_cache()
             self.last_memory_mb = self.active_memory_mb()
 
-    def unload_native(self) -> None:
-        with self.lock:
-            self.native_model = None
-            self.native_processor = None
-            self.native_chat = None
-            self._clear_mlx_cache()
-            self.last_memory_mb = self.active_memory_mb()
-
     def active_memory_mb(self) -> float:
         try:
             import mlx.core as mx
@@ -188,8 +168,6 @@ class ModelManager:
         return self.last_memory_mb
 
     def is_ready(self) -> bool:
-        if self.mode == "native_audio":
-            return self.native_model is not None and self.native_processor is not None
         return (
             self.stt_model is not None
             and self.llm_model is not None
@@ -204,12 +182,9 @@ class ModelManager:
             loaded.append(self.llm_model_id)
         if self.tts_model is not None:
             loaded.append(self.tts_model_id)
-        if self.native_model is not None:
-            loaded.append(self.native_model_id)
 
         return {
             "ok": True,
-            "mode": self.mode,
             "ready": self.is_ready(),
             "loading": self.loading,
             "loading_stage": self.loading_stage,
@@ -219,7 +194,6 @@ class ModelManager:
             "stt_model": self.stt_model_id,
             "llm_model": self.llm_model_id,
             "tts_model": self.tts_model_id,
-            "native_model": self.native_model_id,
             "history_turns": len(self.history),
         }
 
@@ -233,11 +207,6 @@ class ModelManager:
             self.loading = True
             self.last_error = ""
             try:
-                # Free native model first so 16GB M4 stays comfortably under pressure
-                if self.native_model is not None:
-                    self.loading_stage = "Unloading native audio model..."
-                    self.unload_native()
-
                 target_stt = stt_model or self.stt_model_id
                 target_llm = llm_model or self.llm_model_id
                 target_tts = tts_model or self.tts_model_id
@@ -246,8 +215,9 @@ class ModelManager:
                     self.loading_stage = f"Loading STT ({target_stt.split('/')[-1]})..."
                     self.stt_model = None
                     self._clear_mlx_cache()
+                    stt_path = inventory.ensure_local_path(target_stt)
                     from mlx_audio.stt.utils import load as load_stt
-                    self.stt_model = load_stt(target_stt)
+                    self.stt_model = load_stt(stt_path)
                     self.stt_model_id = target_stt
 
                 if self.llm_model is None or target_llm != self.llm_model_id:
@@ -255,57 +225,23 @@ class ModelManager:
                     self.llm_model = None
                     self.llm_tokenizer = None
                     self._clear_mlx_cache()
+                    llm_path = inventory.ensure_local_path(target_llm)
                     from mlx_lm import load as load_llm
                     import mlx_lm.utils as mlu
                     # Some Qwen3.5 text-only HF checkpoints tag model_type as "qwen3_5_text".
                     mlu.MODEL_REMAPPING.setdefault("qwen3_5_text", "qwen3_5")
-                    self.llm_model, self.llm_tokenizer = load_llm(target_llm)
+                    self.llm_model, self.llm_tokenizer = load_llm(llm_path)
                     self.llm_model_id = target_llm
 
                 if self.tts_model is None or target_tts != self.tts_model_id:
                     self.loading_stage = f"Loading TTS ({target_tts.split('/')[-1]})..."
                     self.tts_model = None
                     self._clear_mlx_cache()
+                    tts_path = inventory.ensure_local_path(target_tts)
                     from mlx_audio.tts.utils import load as load_tts
-                    self.tts_model = load_tts(target_tts)
+                    self.tts_model = load_tts(tts_path)
                     self.tts_model_id = target_tts
 
-                self.mode = "smart_uncensored"
-                self.loading_stage = "Ready"
-            except Exception as exc:
-                self.last_error = str(exc)
-                self.loading_stage = f"Error: {exc}"
-                traceback.print_exc()
-                raise
-            finally:
-                self.loading = False
-
-    def load_native(self, native_model: Optional[str] = None) -> None:
-        with self.lock:
-            self.loading = True
-            self.last_error = ""
-            try:
-                # Free 9B smart stack first so 16GB unified memory stays light (~1.5GB)
-                if any(x is not None for x in (self.stt_model, self.llm_model, self.tts_model)):
-                    self.loading_stage = "Unloading Smart Uncensored stack..."
-                    self.unload_smart()
-
-                target_native = native_model or self.native_model_id
-                if self.native_model is None or target_native != self.native_model_id:
-                    self.loading_stage = f"Loading Native Audio ({target_native.split('/')[-1]})..."
-                    self.native_model = None
-                    self.native_processor = None
-                    self._clear_mlx_cache()
-                    from mlx_audio.sts.models.lfm_audio import (
-                        LFM2AudioModel,
-                        LFM2AudioProcessor,
-                    )
-                    self.native_model = LFM2AudioModel.from_pretrained(target_native)
-                    self.native_processor = LFM2AudioProcessor.from_pretrained(target_native)
-                    self.native_model_id = target_native
-                    self.native_chat = None
-
-                self.mode = "native_audio"
                 self.loading_stage = "Ready"
             except Exception as exc:
                 self.last_error = str(exc)
@@ -318,7 +254,6 @@ class ModelManager:
     def reset_history(self) -> None:
         with self.lock:
             self.history.clear()
-            self.native_chat = None
 
 
 manager = ModelManager()
@@ -488,10 +423,10 @@ def _start_parent_watchdog(pid: int) -> None:
 async def lifespan(app: FastAPI):
     _start_parent_watchdog(PARENT_PID)
     yield
+    inventory.cancel_all_downloads()
     loop = asyncio.get_running_loop()
     try:
         await loop.run_in_executor(MLX_EXECUTOR, manager.unload_smart)
-        await loop.run_in_executor(MLX_EXECUTOR, manager.unload_native)
     except Exception:
         pass
     MLX_EXECUTOR.shutdown(wait=False)
@@ -517,72 +452,113 @@ class ModelInventoryState:
         self.downloading: Dict[str, bool] = {}
         self.total_mb: Dict[str, float] = {}
         self.errors: Dict[str, str] = {}
+        self.procs: Dict[str, subprocess.Popen[str]] = {}
+        self.cancelled: set[str] = set()
+        self.live_downloaded_mb: Dict[str, float] = {}
+        self.live_speed_mbps: Dict[str, float] = {}
 
     @staticmethod
-    def _hub_dir() -> str:
-        return os.path.expanduser("~/.cache/huggingface/hub")
+    def _models_dir() -> str:
+        return MODELS_DIR
 
     @staticmethod
     def _repo_dir(model_id: str) -> str:
-        safe = "models--" + model_id.replace("/", "--")
-        return os.path.join(ModelInventoryState._hub_dir(), safe)
+        parts = [p for p in model_id.split("/") if p and p not in (".", "..")]
+        return os.path.join(ModelInventoryState._models_dir(), *parts)
 
     @classmethod
     def _repo_size_and_downloaded(cls, model_id: str) -> tuple[bool, float, float]:
         rdir = cls._repo_dir(model_id)
         if not os.path.isdir(rdir):
             return False, 0.0, 0.0
-        seen: set[str] = set()
         complete_bytes = 0
         incomplete_bytes = 0
         has_weights = False
+        has_incomplete = False
         for root, _, files in os.walk(rdir):
+            rel_root = os.path.relpath(root, rdir)
+            in_cache = rel_root == ".cache" or rel_root.startswith(".cache" + os.sep)
             for name in files:
                 p = os.path.join(root, name)
                 if name.endswith(".incomplete"):
+                    has_incomplete = True
                     try:
                         incomplete_bytes += os.path.getsize(p)
                     except OSError:
                         pass
                     continue
-                real = os.path.realpath(p)
-                if real in seen or not os.path.isfile(real):
+                if in_cache or not os.path.isfile(p):
                     continue
-                seen.add(real)
-                sz = os.path.getsize(real)
+                try:
+                    sz = os.path.getsize(p)
+                except OSError:
+                    continue
                 complete_bytes += sz
                 if name.endswith(".safetensors") or sz > 20 * 1024 * 1024:
                     has_weights = True
+        # If a sharded/indexed model exists, verify every shard listed in its index is present.
+        if has_weights and has_incomplete:
+            idx_path = os.path.join(rdir, "model.safetensors.index.json")
+            if os.path.isfile(idx_path):
+                try:
+                    with open(idx_path, "r", encoding="utf-8") as fh:
+                        idx = json.load(fh)
+                    shards = set((idx.get("weight_map") or {}).values())
+                    if shards and all(os.path.isfile(os.path.join(rdir, s)) for s in shards):
+                        has_incomplete = False
+                except Exception:
+                    pass
         return (
-            has_weights,
+            has_weights and not has_incomplete,
             round(complete_bytes / (1024 * 1024), 1),
             round((complete_bytes + incomplete_bytes) / (1024 * 1024), 1),
         )
+
+    def ensure_local_path(self, model_id: str) -> str:
+        rdir = self._repo_dir(model_id)
+        downloaded, _, _ = self._repo_size_and_downloaded(model_id)
+        if downloaded and os.path.isdir(rdir):
+            return rdir
+        os.makedirs(rdir, exist_ok=True)
+        from huggingface_hub import snapshot_download
+        snapshot_download(repo_id=model_id, local_dir=rdir)
+        return rdir
 
     def snapshot(self) -> List[Dict[str, Any]]:
         out: List[Dict[str, Any]] = []
         with self._lock:
             dl_copy = dict(self.downloading)
             tot_copy = dict(self.total_mb)
+            live_dl_copy = dict(self.live_downloaded_mb)
+            live_spd_copy = dict(self.live_speed_mbps)
             err_copy = dict(self.errors)
         for mid in KNOWN_MODELS:
-            downloaded, size_mb, dl_mb = self._repo_size_and_downloaded(mid)
+            downloaded, size_mb, disk_dl_mb = self._repo_size_and_downloaded(mid)
             total = tot_copy.get(mid, 0.0)
             is_dl = dl_copy.get(mid, False)
+            speed_mbps = live_spd_copy.get(mid, 0.0) if is_dl else 0.0
+            if is_dl:
+                # Use live subprocess tqdm progress so stale .incomplete files never inflate numbers.
+                dl_mb = live_dl_copy.get(mid, 0.0)
+                if total > 0 and dl_mb > total:
+                    dl_mb = total
+            else:
+                dl_mb = size_mb if downloaded else disk_dl_mb
             progress = 0.0
-            if downloaded:
+            if is_dl and total > 0:
+                progress = min(0.999, max(0.0, dl_mb / total))
+            elif downloaded:
                 progress = 1.0
-            elif is_dl and total > 0:
-                progress = min(0.99, max(0.01, dl_mb / total))
             out.append(
                 {
                     "id": mid,
-                    "downloaded": downloaded,
+                    "downloaded": downloaded and not is_dl,
                     "size_mb": size_mb,
-                    "downloaded_mb": dl_mb,
-                    "total_mb": total,
-                    "progress": round(progress, 3),
+                    "downloaded_mb": round(dl_mb, 1),
+                    "total_mb": round(total, 1),
+                    "progress": round(progress, 4),
                     "downloading": is_dl,
+                    "speed_mbps": round(speed_mbps, 2),
                     "error": err_copy.get(mid, ""),
                 }
             )
@@ -592,14 +568,31 @@ class ModelInventoryState:
         with self._lock:
             if self.downloading.get(model_id, False):
                 return
+            self.cancelled.discard(model_id)
             self.downloading[model_id] = True
+            self.live_downloaded_mb[model_id] = 0.0
+            self.live_speed_mbps[model_id] = 0.0
             self.errors[model_id] = ""
 
-        def _dl() -> None:
-            try:
-                from huggingface_hub import HfApi, snapshot_download
+        def _cleanup_incomplete(repo_dir: str) -> None:
+            cache_dir = os.path.join(repo_dir, ".cache", "huggingface", "download")
+            if not os.path.isdir(cache_dir):
+                return
+            for root, _, files in os.walk(cache_dir):
+                for name in files:
+                    if name.endswith(".incomplete"):
+                        try:
+                            os.unlink(os.path.join(root, name))
+                        except OSError:
+                            pass
 
-                # Fetch exact total repo size up front for accurate % progress bars.
+        def _dl() -> None:
+            proc: Optional[subprocess.Popen[str]] = None
+            target_dir = self._repo_dir(model_id)
+            try:
+                from huggingface_hub import HfApi
+
+                # Fetch exact total repo size up front for accurate progress denominator.
                 try:
                     info = HfApi().model_info(model_id, files_metadata=True)
                     total_bytes = sum((s.size or 0) for s in (info.siblings or []))
@@ -609,58 +602,255 @@ class ModelInventoryState:
                 except Exception:
                     pass
 
-                snapshot_download(repo_id=model_id)
+                with self._lock:
+                    if model_id in self.cancelled:
+                        return
+
+                os.makedirs(target_dir, exist_ok=True)
+
+                # Subprocess streams live JSON progress from huggingface_hub's byte bars
+                # (works accurately for both hf_xet and standard HTTP downloads).
+                helper_code = r'''
+import json, sys, threading, time
+from collections import deque
+from huggingface_hub import snapshot_download
+from huggingface_hub.utils import tqdm as hf_tqdm
+
+state_lock = threading.Lock()
+transfer_n = 0
+reconstruct_n = 0
+reconstruct_total = 0
+last_emit = 0.0
+samples = deque()
+
+def emit(force=False):
+    global last_emit
+    now = time.monotonic()
+    with state_lock:
+        if not force and (now - last_emit) < 0.15:
+            return
+        last_emit = now
+        cur = max(transfer_n, reconstruct_n)
+        # Keep a 2.5s rolling window for a smooth, responsive speed readout.
+        samples.append((now, cur))
+        while len(samples) > 1 and (now - samples[0][0]) > 2.5:
+            samples.popleft()
+        speed_bps = 0.0
+        if len(samples) >= 2:
+            dt = samples[-1][0] - samples[0][0]
+            db = samples[-1][1] - samples[0][1]
+            if dt > 0.05 and db >= 0:
+                speed_bps = db / dt
+        payload = {
+            "downloaded_bytes": int(cur),
+            "transfer_bytes": int(transfer_n),
+            "reconstruct_bytes": int(reconstruct_n),
+            "total_bytes": int(reconstruct_total),
+            "speed_bps": round(speed_bps, 1),
+        }
+    print("FREEFALL_DL:" + json.dumps(payload), flush=True)
+
+class _ProgressTqdm(hf_tqdm):
+    def __init__(self, *args, **kwargs):
+        self._ff_name = kwargs.get("name") or ""
+        self._ff_is_transfer = (self._ff_name == "huggingface_hub.snapshot_download.transfer")
+        self._ff_is_reconstruct = (self._ff_name == "huggingface_hub.snapshot_download")
+        # Keep bar active for callbacks while suppressing terminal ANSI output.
+        kwargs["disable"] = False
+        super().__init__(*args, **kwargs)
+
+    def display(self, msg=None, pos=None):
+        return True
+
+    def refresh(self, nolock=False, lock_args=None):
+        global reconstruct_total
+        if self._ff_is_reconstruct and self.total:
+            with state_lock:
+                if self.total > reconstruct_total:
+                    reconstruct_total = int(self.total)
+            emit(force=False)
+        return True
+
+    def update(self, n=1):
+        global transfer_n, reconstruct_n, reconstruct_total
+        if n:
+            if self._ff_is_transfer:
+                with state_lock:
+                    transfer_n += int(n)
+                emit(force=False)
+            elif self._ff_is_reconstruct:
+                with state_lock:
+                    reconstruct_n += int(n)
+                    if self.total and self.total > reconstruct_total:
+                        reconstruct_total = int(self.total)
+                emit(force=False)
+        return super().update(n)
+
+    def close(self):
+        if self._ff_is_transfer or self._ff_is_reconstruct:
+            emit(force=True)
+        return super().close()
+
+snapshot_download(
+    repo_id=sys.argv[1],
+    local_dir=sys.argv[2],
+    tqdm_class=_ProgressTqdm,
+)
+emit(force=True)
+'''
+                cmd = [sys.executable, "-u", "-c", helper_code, model_id, target_dir]
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    bufsize=1,
+                )
+                with self._lock:
+                    cancelled_now = model_id in self.cancelled
+                    if not cancelled_now:
+                        self.procs[model_id] = proc
+                if cancelled_now:
+                    self._terminate_proc(proc)
+                    return
+
+                # Drain stderr on a helper thread so pipes never deadlock.
+                stderr_chunks: List[str] = []
+
+                def _drain_stderr(pipe: Any) -> None:
+                    try:
+                        data = pipe.read()
+                        if data:
+                            stderr_chunks.append(data)
+                    except Exception:
+                        pass
+
+                err_thread = threading.Thread(target=_drain_stderr, args=(proc.stderr,), daemon=True)
+                err_thread.start()
+
+                if proc.stdout is not None:
+                    for line in proc.stdout:
+                        line = line.strip()
+                        if not line.startswith("FREEFALL_DL:"):
+                            continue
+                        try:
+                            info = json.loads(line[len("FREEFALL_DL:"):])
+                        except Exception:
+                            continue
+                        dl_bytes = float(info.get("downloaded_bytes", 0) or 0)
+                        tot_bytes = float(info.get("total_bytes", 0) or 0)
+                        spd_bps = float(info.get("speed_bps", 0) or 0)
+                        with self._lock:
+                            if model_id in self.cancelled:
+                                continue
+                            self.live_downloaded_mb[model_id] = dl_bytes / (1024 * 1024)
+                            if tot_bytes > 0:
+                                cur_tot = self.total_mb.get(model_id, 0.0)
+                                new_tot = tot_bytes / (1024 * 1024)
+                                if cur_tot <= 0 or new_tot > cur_tot:
+                                    self.total_mb[model_id] = round(new_tot, 1)
+                            self.live_speed_mbps[model_id] = spd_bps / (1024 * 1024)
+
+                proc.wait()
+                err_thread.join(timeout=2.0)
+
+                with self._lock:
+                    was_cancelled = model_id in self.cancelled
+                if not was_cancelled and proc.returncode == 0:
+                    _cleanup_incomplete(target_dir)
+                elif not was_cancelled and proc.returncode != 0:
+                    stderr_text = "".join(stderr_chunks)
+                    msg = stderr_text.strip().splitlines()
+                    err_line = msg[-1] if msg else f"Download failed (exit {proc.returncode})"
+                    with self._lock:
+                        self.errors[model_id] = err_line
             except Exception as exc:
                 with self._lock:
-                    self.errors[model_id] = str(exc)
+                    if model_id not in self.cancelled:
+                        self.errors[model_id] = str(exc)
             finally:
                 with self._lock:
+                    self.procs.pop(model_id, None)
+                    was_cancelled = model_id in self.cancelled
+                    self.cancelled.discard(model_id)
                     self.downloading[model_id] = False
+                    self.live_speed_mbps[model_id] = 0.0
+                    self.live_downloaded_mb.pop(model_id, None)
+                if was_cancelled:
+                    has_weights, _, _ = self._repo_size_and_downloaded(model_id)
+                    if not has_weights:
+                        self.delete_model(model_id)
 
-        # Independent thread per model enables true concurrent parallel downloads
-        # without blocking MLX GPU inference or other downloads.
+        # Independent watcher thread per model enables parallel downloads without blocking MLX.
         threading.Thread(target=_dl, daemon=True, name=f"dl-{model_id.split('/')[-1]}").start()
+
+    def _terminate_proc(self, proc: subprocess.Popen[str]) -> None:
+        if proc.poll() is not None:
+            return
+        try:
+            proc.terminate()
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+                proc.wait(timeout=1.0)
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+    def cancel_download(self, model_id: str) -> bool:
+        with self._lock:
+            was_active = self.downloading.get(model_id, False) or model_id in self.procs
+            if not was_active:
+                return False
+            self.cancelled.add(model_id)
+            self.downloading[model_id] = False
+            self.live_speed_mbps[model_id] = 0.0
+            self.live_downloaded_mb.pop(model_id, None)
+            self.errors[model_id] = ""
+            proc = self.procs.pop(model_id, None)
+
+        if proc is not None:
+            self._terminate_proc(proc)
+
+        has_weights, _, _ = self._repo_size_and_downloaded(model_id)
+        if not has_weights:
+            self.delete_model(model_id)
+        return True
+
+    def cancel_all_downloads(self) -> None:
+        with self._lock:
+            ids = list(self.procs.keys())
+            for mid in ids:
+                self.cancelled.add(mid)
+                self.downloading[mid] = False
+            procs = [self.procs.pop(mid) for mid in ids]
+        for proc in procs:
+            self._terminate_proc(proc)
 
     def delete_model(self, model_id: str) -> float:
         import shutil
         rdir = self._repo_dir(model_id)
         if not os.path.isdir(rdir):
             return 0.0
-        shutil.rmtree(rdir)
-
-        # Safely prune ONLY unreferenced shared Xet blobs
-        hub = self._hub_dir()
-        referenced: set[str] = set()
-        for entry in os.listdir(hub):
-            if not entry.startswith("models--"):
-                continue
-            full = os.path.join(hub, entry)
-            if not os.path.isdir(full):
-                continue
-            for root, _, files in os.walk(full):
-                for name in files:
-                    p = os.path.join(root, name)
-                    if os.path.islink(p):
-                        referenced.add(os.path.realpath(p))
-
         freed = 0
-        blobs_dir = os.path.join(hub, "blobs")
-        if os.path.isdir(blobs_dir):
-            for root, dirs, files in os.walk(blobs_dir, topdown=False):
-                for name in files:
-                    p = os.path.join(root, name)
-                    if os.path.realpath(p) not in referenced:
-                        try:
-                            freed += os.path.getsize(p)
-                            os.unlink(p)
-                        except OSError:
-                            pass
-                for dname in dirs:
-                    dp = os.path.join(root, dname)
-                    try:
-                        os.rmdir(dp)
-                    except OSError:
-                        pass
+        for root, _, files in os.walk(rdir):
+            for name in files:
+                try:
+                    freed += os.path.getsize(os.path.join(root, name))
+                except OSError:
+                    pass
+        shutil.rmtree(rdir)
+        # Clean up empty <org> parent directory inside models/
+        parent = os.path.dirname(rdir)
+        models_root = os.path.abspath(self._models_dir())
+        if os.path.abspath(parent) != models_root and os.path.isdir(parent):
+            try:
+                if not os.listdir(parent):
+                    os.rmdir(parent)
+            except OSError:
+                pass
         with self._lock:
             self.errors[model_id] = ""
         return round(freed / (1024 * 1024), 1)
@@ -674,11 +864,9 @@ class ModelIDRequest(BaseModel):
 
 
 class ModeRequest(BaseModel):
-    mode: str  # "smart_uncensored" | "native_audio"
     stt_model: Optional[str] = None
     llm_model: Optional[str] = None
     tts_model: Optional[str] = None
-    native_model: Optional[str] = None
 
 
 class TurnRequest(BaseModel):
@@ -719,12 +907,18 @@ def download_model(req: ModelIDRequest) -> Dict[str, Any]:
     return {"ok": True, "models": inventory.snapshot()}
 
 
+@app.post("/v1/models/cancel", dependencies=[Depends(require_auth)])
+async def cancel_model_download(req: ModelIDRequest) -> Dict[str, Any]:
+    if req.model_id not in KNOWN_MODELS:
+        raise HTTPException(status_code=400, detail="Unknown model id")
+    cancelled = await asyncio.to_thread(inventory.cancel_download, req.model_id)
+    return {"ok": True, "cancelled": cancelled, "models": inventory.snapshot()}
+
+
 @app.post("/v1/models/delete", dependencies=[Depends(require_auth)])
 async def delete_model(req: ModelIDRequest) -> Dict[str, Any]:
     # Unload if this model is currently resident in MLX memory
     def _unload_if_needed() -> None:
-        if manager.native_model is not None and manager.native_model_id == req.model_id:
-            manager.unload_native()
         if manager.llm_model is not None and manager.llm_model_id == req.model_id:
             manager.unload_smart()
         if manager.stt_model is not None and manager.stt_model_id == req.model_id:
@@ -752,18 +946,12 @@ def cancel_request(request_id: str) -> Dict[str, Any]:
 
 @app.post("/v1/mode", dependencies=[Depends(require_auth)])
 async def switch_mode(req: ModeRequest) -> JSONResponse:
-    if req.mode not in ("smart_uncensored", "native_audio"):
-        raise HTTPException(status_code=400, detail="Unknown mode")
-
     def _run() -> Dict[str, Any]:
-        if req.mode == "native_audio":
-            manager.load_native(native_model=req.native_model)
-        else:
-            manager.load_smart(
-                stt_model=req.stt_model,
-                llm_model=req.llm_model,
-                tts_model=req.tts_model,
-            )
+        manager.load_smart(
+            stt_model=req.stt_model,
+            llm_model=req.llm_model,
+            tts_model=req.tts_model,
+        )
         return manager.status_dict()
 
     try:
@@ -793,7 +981,7 @@ async def turn_smart(req: TurnRequest) -> StreamingResponse:
         def worker() -> None:
             nonlocal stt_ms, ttft_ms, first_audio_ms, wav_path
             try:
-                if manager.mode != "smart_uncensored" or not manager.is_ready():
+                if not manager.is_ready():
                     emit({"type": "status", "message": "Loading Smart Uncensored stack..."})
                     manager.load_smart()
 
@@ -896,7 +1084,6 @@ async def turn_smart(req: TurnRequest) -> StreamingResponse:
                 emit(
                     {
                         "type": "metrics",
-                        "mode": "smart_uncensored",
                         "stt_ms": stt_ms,
                         "ttft_ms": ttft_ms,
                         "first_audio_ms": first_audio_ms,
@@ -927,174 +1114,3 @@ async def turn_smart(req: TurnRequest) -> StreamingResponse:
 
     return StreamingResponse(event_stream(), media_type="text/event-stream")
 
-
-@app.post("/v1/turn/native", dependencies=[Depends(require_auth)])
-async def turn_native(req: TurnRequest) -> StreamingResponse:
-    """Direct Audio-In -> Audio-Out via LFM2.5-Audio-1.5B-5bit."""
-    cancel_ev = cancels.register(req.request_id)
-
-    async def event_stream() -> AsyncIterator[str]:
-        t0 = time.perf_counter()
-        ttft_ms = 0.0
-        first_audio_ms = 0.0
-        wav_path: Optional[str] = None
-        queue: asyncio.Queue[Optional[str]] = asyncio.Queue()
-        loop = asyncio.get_running_loop()
-
-        def emit(payload: Dict[str, Any]) -> None:
-            loop.call_soon_threadsafe(queue.put_nowait, _sse(payload))
-
-        def worker() -> None:
-            nonlocal ttft_ms, first_audio_ms, wav_path
-            try:
-                if manager.mode != "native_audio" or not manager.is_ready():
-                    emit({"type": "status", "message": "Loading LFM2.5-Audio-1.5B..."})
-                    manager.load_native()
-
-                import mlx.core as mx
-                from mlx_audio.sts.models.lfm_audio import ChatState, LFMModality
-                from mlx_audio.sts.models.lfm_audio.model import (
-                    AUDIO_EOS_TOKEN,
-                    TEXT_END_TOKEN,
-                )
-
-                processor = manager.native_processor
-                model = manager.native_model
-
-                chat = ChatState(processor)
-                chat.new_turn("system")
-                # Use the exact upstream chat prompt recipe so LFM2.5-Audio stays coherent.
-                chat.add_text("Respond with interleaved text and audio.")
-                chat.end_turn()
-
-                chat.new_turn("user")
-                if req.audio_b64:
-                    wav_path = _decode_audio_b64_to_wav_path(req.audio_b64)
-                    audio, sr = sf.read(wav_path)
-                    audio_arr = mx.array(np.asarray(audio, dtype=np.float32))
-                    chat.add_audio(audio_arr, sample_rate=int(sr))
-                    emit({"type": "transcript", "text": "[voice input]"})
-                elif req.text:
-                    chat.add_text(req.text.strip())
-                else:
-                    emit({"type": "error", "message": "No audio or text provided."})
-                    return
-                chat.end_turn()
-                chat.new_turn("assistant")
-
-                got_text = False
-                got_audio = False
-                text_done = False
-                all_frames: List[Any] = []
-                decoded_count = 0
-                overlap_frames = 6  # Left-context frames eliminate detokenizer splice hiss/breaks (4x lower MAE)
-                spf = 1920  # Exact 24 kHz samples per LFM2.5-Audio frame (80 ms)
-                prev_tail: Optional[np.ndarray] = None
-                xfade_samples = 384  # 16 ms raised-cosine crossfade across chunk joins
-                flush_threshold = 8  # ~640 ms for crisp, clean first-audio playback
-
-                def flush_audio() -> None:
-                    nonlocal got_audio, first_audio_ms, decoded_count, prev_tail
-                    new_count = len(all_frames) - decoded_count
-                    if new_count <= 0:
-                        return
-                    start_idx = max(0, decoded_count - overlap_frames)
-                    sub_frames = all_frames[start_idx:]
-                    decoded_count = len(all_frames)
-                    try:
-                        codes = mx.stack(sub_frames, axis=1)[None, :]
-                        wav = processor.decode_audio(codes, codec="detokenizer")
-                        mx.eval(wav)
-                        arr = np.asarray(wav, dtype=np.float32).squeeze()
-                        if arr.ndim > 1:
-                            arr = arr.mean(axis=-1)
-                        keep = new_count * spf
-                        if arr.size > keep:
-                            arr = arr[-keep:]
-                        arr = arr - float(np.mean(arr))
-
-                        # Smooth 16 ms crossfade with previous chunk's tail for seamless continuous voice
-                        if prev_tail is not None and arr.size > xfade_samples and prev_tail.size == xfade_samples:
-                            w = 0.5 - 0.5 * np.cos(np.linspace(0.0, np.pi, xfade_samples, dtype=np.float32))
-                            arr[:xfade_samples] = prev_tail * (1.0 - w) + arr[:xfade_samples] * w
-                        if arr.size > xfade_samples:
-                            prev_tail = arr[-xfade_samples:].copy()
-
-                        b64 = _waveform_to_pcm16_b64(arr)
-                        if b64:
-                            if not got_audio:
-                                got_audio = True
-                                first_audio_ms = round((time.perf_counter() - t0) * 1000, 1)
-                            emit({"type": "audio_pcm", "sample_rate": 24000, "pcm_b64": b64})
-                    except Exception as dec_err:
-                        traceback.print_exc()
-                        emit({"type": "error", "message": f"Audio decode failed: {dec_err}"})
-
-                for token, modality in model.generate_interleaved(
-                    **dict(chat),
-                    max_new_tokens=max(256, min(1024, req.max_tokens * 3)),
-                    audio_temperature=0.65,
-                    audio_top_k=4,
-                ):
-                    if cancel_ev.is_set():
-                        break
-                    mx.eval(token)
-                    if modality == LFMModality.TEXT:
-                        tid = int(token.item())
-                        if tid == TEXT_END_TOKEN:
-                            text_done = True
-                            continue
-                        if not got_text:
-                            got_text = True
-                            ttft_ms = round((time.perf_counter() - t0) * 1000, 1)
-                        piece = processor.decode_text(token[None])
-                        if piece:
-                            emit({"type": "text_delta", "text": piece})
-                    else:
-                        if int(token[0].item()) == AUDIO_EOS_TOKEN:
-                            flush_audio()
-                            if text_done:
-                                break
-                            continue
-                        all_frames.append(token)
-                        if (len(all_frames) - decoded_count) >= flush_threshold:
-                            flush_audio()
-                            flush_threshold = 14
-
-                if not cancel_ev.is_set():
-                    flush_audio()
-
-                total_ms = round((time.perf_counter() - t0) * 1000, 1)
-                emit(
-                    {
-                        "type": "metrics",
-                        "mode": "native_audio",
-                        "stt_ms": 0.0,
-                        "ttft_ms": ttft_ms,
-                        "first_audio_ms": first_audio_ms,
-                        "total_ms": total_ms,
-                        "memory_mb": manager.active_memory_mb(),
-                    }
-                )
-            except Exception as exc:
-                traceback.print_exc()
-                emit({"type": "error", "message": str(exc)})
-            finally:
-                if wav_path and os.path.exists(wav_path):
-                    try:
-                        os.unlink(wav_path)
-                    except OSError:
-                        pass
-                cancels.clear(req.request_id)
-                emit({"type": "done", "cancelled": cancel_ev.is_set()})
-                loop.call_soon_threadsafe(queue.put_nowait, None)
-
-        loop.run_in_executor(MLX_EXECUTOR, worker)
-
-        while True:
-            item = await queue.get()
-            if item is None:
-                break
-            yield item
-
-    return StreamingResponse(event_stream(), media_type="text/event-stream")

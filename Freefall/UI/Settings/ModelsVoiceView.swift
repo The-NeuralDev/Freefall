@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ModelsVoiceView: View {
     @Bindable var appState: AppState
+    @State private var isCachePopoverPresented = false
 
     private let smartStackIDs = [
         "lukey03/Qwen3.5-9B-abliterated-MLX-4bit",
@@ -14,18 +15,7 @@ struct ModelsVoiceView: View {
             VStack(alignment: .leading, spacing: 22) {
                 header
                 sidecarCard
-                modeSelector
-
-                // Show both stacks clearly so users can download/delete any model in parallel
-                // without flipping toggles back and forth.
-                if appState.voiceMode == .nativeAudio {
-                    nativeAudioConfig
-                    smartStackConfig
-                } else {
-                    smartStackConfig
-                    nativeAudioConfig
-                }
-
+                smartStackConfig
                 personaCard
             }
             .padding(28)
@@ -64,24 +54,145 @@ struct ModelsVoiceView: View {
                     .studioCard(cornerRadius: 10)
                 }
 
-                HStack(spacing: 6) {
-                    Text(ModelInventoryItem.formatMB(sidecar.totalCachedMB))
-                        .foregroundStyle(FreefallTheme.textPrimary)
-                    Text("cached")
-                        .foregroundStyle(FreefallTheme.textTertiary)
-                    Text("·")
-                        .foregroundStyle(FreefallTheme.textTertiary)
-                    Text(String(format: "%.1f GB", sidecar.freeDiskGB))
-                        .foregroundStyle(sidecar.freeDiskGB < 3 ? FreefallTheme.warning : FreefallTheme.live)
-                    Text("free")
-                        .foregroundStyle(FreefallTheme.textTertiary)
+                Button {
+                    isCachePopoverPresented.toggle()
+                } label: {
+                    HStack(spacing: 6) {
+                        Text(ModelInventoryItem.formatMB(sidecar.totalCachedMB))
+                            .foregroundStyle(FreefallTheme.textPrimary)
+                        Text("cached")
+                            .foregroundStyle(FreefallTheme.textTertiary)
+                        Text("·")
+                            .foregroundStyle(FreefallTheme.textTertiary)
+                        Text(String(format: "%.1f GB", sidecar.freeDiskGB))
+                            .foregroundStyle(sidecar.freeDiskGB < 3 ? FreefallTheme.warning : FreefallTheme.live)
+                        Text("free")
+                            .foregroundStyle(FreefallTheme.textTertiary)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundStyle(FreefallTheme.textTertiary)
+                    }
+                    .font(.system(size: 11, design: .monospaced))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .studioCard(cornerRadius: 10)
                 }
-                .font(.system(size: 11, design: .monospaced))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .studioCard(cornerRadius: 10)
+                .buttonStyle(.plain)
+                .help("Inspect or clear cached models")
+                .popover(isPresented: $isCachePopoverPresented, arrowEdge: .bottom) {
+                    cachePopover
+                }
             }
         }
+    }
+
+    private var cachePopover: some View {
+        let sidecar = appState.voice.sidecar
+        let items = sidecar.cachedInventoryItems
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Cached Models")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(FreefallTheme.textPrimary)
+                    Text("\(ModelInventoryItem.formatMB(sidecar.totalCachedMB)) used · \(String(format: "%.1f GB", sidecar.freeDiskGB)) free")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(FreefallTheme.textTertiary)
+                }
+                Spacer()
+                if !items.isEmpty {
+                    Button {
+                        Task { await sidecar.clearAllCachedModels() }
+                    } label: {
+                        Text("Clear All")
+                    }
+                    .buttonStyle(StudioButtonStyle(variant: .destructive, compact: true))
+                }
+            }
+
+            Divider().overlay(FreefallTheme.border)
+
+            if items.isEmpty {
+                Text("No cached models in models/.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(FreefallTheme.textSecondary)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 14)
+            } else {
+                VStack(spacing: 6) {
+                    ForEach(items) { item in
+                        let size = sidecar.cachedSizeMB(for: item)
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(displayName(for: item.id))
+                                        .font(.system(size: 12.5, weight: .medium))
+                                        .foregroundStyle(FreefallTheme.textPrimary)
+                                        .lineLimit(1)
+                                    if !item.downloaded {
+                                        Text("Partial")
+                                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                            .foregroundStyle(FreefallTheme.warning)
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(Capsule().fill(FreefallTheme.warning.opacity(0.14)))
+                                    }
+                                }
+                                Text(item.id)
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundStyle(FreefallTheme.textTertiary)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 8)
+                            Text(ModelInventoryItem.formatMB(size))
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(FreefallTheme.textSecondary)
+                            Button {
+                                Task { await sidecar.deleteModel(item.id) }
+                            } label: {
+                                Text("Clear")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(FreefallTheme.critical)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                            .fill(FreefallTheme.critical.opacity(0.12))
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                            .help("Delete \(displayName(for: item.id)) (\(ModelInventoryItem.formatMB(size)))")
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 7)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(FreefallTheme.surface)
+                        )
+                    }
+                }
+            }
+
+            Text("Stored in Freefall/models/ (active downloads are excluded from Clear All).")
+                .font(.system(size: 10.5))
+                .foregroundStyle(FreefallTheme.textTertiary)
+        }
+        .padding(14)
+        .frame(width: 390)
+        .background(FreefallTheme.sidebar)
+    }
+
+    private func displayName(for modelID: String) -> String {
+        if let llm = LLMModelOption.defaults.first(where: { $0.id == modelID }) {
+            return llm.label
+        }
+        if modelID == "mlx-community/parakeet-tdt-0.6b-v3" {
+            return "Parakeet TDT 0.6B v3 (STT)"
+        }
+        if modelID == "mlx-community/Kokoro-82M-bf16" {
+            return "Kokoro 82M (TTS)"
+        }
+        return modelID.components(separatedBy: "/").last ?? modelID
     }
 
     private var sidecarCard: some View {
@@ -110,13 +221,13 @@ struct ModelsVoiceView: View {
                     ProgressView()
                         .controlSize(.small)
                 } else if sidecar.isVenvInstalled {
-                    Button(sidecar.connectionState.isReady && sidecar.lastHealth?.ready == true ? "Reload Active Mode" : "Start & Load Mode") {
-                        Task { await appState.voice.ensureModeLoaded(appState.voiceMode) }
+                    Button(sidecar.connectionState.isReady && sidecar.lastHealth?.ready == true ? "Reload Stack" : "Start & Load Stack") {
+                        Task { await appState.voice.ensureModelsLoaded() }
                     }
                     .buttonStyle(StudioButtonStyle(variant: .primary, compact: true))
                 } else {
                     Button(sidecar.setupError.isEmpty ? "Set Up Engine" : "Retry Setup") {
-                        Task { await appState.setupEngineAndLoadActiveMode() }
+                        Task { await appState.setupEngineAndLoadModels() }
                     }
                     .buttonStyle(StudioButtonStyle(variant: .primary, compact: true))
                 }
@@ -149,7 +260,7 @@ struct ModelsVoiceView: View {
                 .foregroundStyle(sidecar.setupError.isEmpty ? FreefallTheme.textSecondary : FreefallTheme.critical)
             } else if let health = sidecar.lastHealth {
                 HStack(spacing: 14) {
-                    statChip(label: "Active Mode", value: health.mode == "native_audio" ? "Native Audio" : "Smart Uncensored")
+                    statChip(label: "Active Stack", value: "Smart Uncensored")
                     statChip(label: "MLX Memory", value: "\(Int(health.memoryMB)) MB")
                     statChip(label: "Models Loaded", value: "\(health.loadedModels.count)")
                 }
@@ -157,84 +268,6 @@ struct ModelsVoiceView: View {
         }
         .padding(16)
         .studioCard(cornerRadius: 14)
-    }
-
-    private var modeSelector: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("Audio Pipeline")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(FreefallTheme.textPrimary)
-                Spacer()
-                HStack(spacing: 8) {
-                    Text("Ultra-Low-Latency Native Audio")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(FreefallTheme.textSecondary)
-                    Toggle(
-                        "",
-                        isOn: Binding(
-                            get: { appState.isUltraLowLatencyNativeAudioEnabled },
-                            set: { appState.isUltraLowLatencyNativeAudioEnabled = $0 }
-                        )
-                    )
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
-                    .labelsHidden()
-                    .disabled(appState.isEngineBusy)
-                }
-            }
-
-            HStack(spacing: 12) {
-                ForEach(VoiceMode.allCases) { mode in
-                    let selected = appState.voiceMode == mode
-                    Button {
-                        Task { await appState.voice.switchMode(mode) }
-                    } label: {
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack {
-                                Text(mode.title)
-                                    .font(.system(size: 14, weight: .semibold))
-                                    .foregroundStyle(FreefallTheme.textPrimary)
-                                Spacer()
-                                if selected {
-                                    Text("Active")
-                                        .font(.system(size: 10, weight: .semibold))
-                                        .foregroundStyle(Color.black)
-                                        .padding(.horizontal, 7)
-                                        .padding(.vertical, 2)
-                                        .background(Capsule().fill(Color.white))
-                                }
-                            }
-                            Text(mode.subtitle)
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(FreefallTheme.textSecondary)
-                                .multilineTextAlignment(.leading)
-
-                            HStack(spacing: 10) {
-                                Text(mode.estimatedRAMLabel)
-                                Text("·")
-                                Text(mode.expectedLatencyLabel)
-                            }
-                            .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundStyle(FreefallTheme.textTertiary)
-                        }
-                        .padding(14)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(
-                            RoundedRectangle(cornerRadius: 13, style: .continuous)
-                                .fill(selected ? FreefallTheme.surfaceElevated : FreefallTheme.surface)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 13, style: .continuous)
-                                .strokeBorder(selected ? FreefallTheme.borderStrong : FreefallTheme.border, lineWidth: 1)
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(appState.isEngineBusy)
-                    .opacity(appState.isEngineBusy ? 0.55 : 1)
-                }
-            }
-        }
     }
 
     private var smartStackConfig: some View {
@@ -247,7 +280,7 @@ struct ModelsVoiceView: View {
                     Text("Smart Uncensored Stack")
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(FreefallTheme.textPrimary)
-                    if appState.voiceMode == .smartUncensored {
+                    if sidecar.lastHealth?.ready == true {
                         activeBadge
                     }
                 }
@@ -341,46 +374,6 @@ struct ModelsVoiceView: View {
         }
     }
 
-    private var nativeAudioConfig: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
-                Text("Ultra-Low-Latency Native Audio")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(FreefallTheme.textPrimary)
-                if appState.voiceMode == .nativeAudio {
-                    activeBadge
-                }
-            }
-
-            VStack(alignment: .leading, spacing: 6) {
-                ForEach(NativeModelOption.defaults) { option in
-                    let selected = appState.selectedNativeModel == option.id
-                    modelRow(
-                        id: option.id,
-                        title: option.label,
-                        detail: option.detail,
-                        estimatedSize: option.sizeLabel,
-                        selected: selected,
-                        onSelect: {
-                            if appState.selectedNativeModel != option.id {
-                                appState.selectedNativeModel = option.id
-                                if appState.isSessionActive { appState.stopSession() }
-                            }
-                        }
-                    )
-                }
-
-                Text("Direct audio-in → audio-out keeps memory footprint tiny (~1.5 GB) and responds directly with 24 kHz audio frames. Pick bf16 for noticeably cleaner clarity over 5-bit.")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(FreefallTheme.textTertiary)
-                    .padding(.horizontal, 6)
-                    .padding(.top, 4)
-            }
-            .padding(12)
-            .studioCard(cornerRadius: 14)
-        }
-    }
-
     private var personaCard: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
@@ -424,20 +417,25 @@ struct ModelsVoiceView: View {
     ) -> some View {
         let sidecar = appState.voice.sidecar
         let item = sidecar.inventoryItem(for: id)
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 12) {
-                Button(action: onSelect) {
-                    HStack(spacing: 10) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 6) {
-                                Text(title)
-                                    .font(.system(size: 13, weight: .medium))
-                                    .foregroundStyle(FreefallTheme.textPrimary)
-                                if item.downloaded {
-                                    Circle()
-                                        .fill(FreefallTheme.live)
-                                        .frame(width: 6, height: 6)
-                                }
+        return HStack(spacing: 12) {
+            Button(action: onSelect) {
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(title)
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(FreefallTheme.textPrimary)
+                            if item.downloaded {
+                                Circle()
+                                    .fill(FreefallTheme.live)
+                                    .frame(width: 6, height: 6)
+                            }
+                        }
+                        HStack(spacing: 6) {
+                            if item.downloading {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .scaleEffect(0.75)
                             }
                             Text(
                                 !item.error.isEmpty ? item.error
@@ -452,60 +450,57 @@ struct ModelsVoiceView: View {
                             )
                             .lineLimit(2)
                         }
-                        Spacer()
-                        Text(item.downloaded ? item.formattedSize : estimatedSize)
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(item.downloaded ? FreefallTheme.live.opacity(0.9) : FreefallTheme.textTertiary)
-                        if showRadio {
-                            Image(systemName: selected ? "largecircle.fill.circle" : "circle")
-                                .foregroundStyle(selected ? Color.white : FreefallTheme.textTertiary)
-                        }
                     }
-                    .contentShape(Rectangle())
+                    Spacer()
+                    Text(item.downloaded ? item.formattedSize : estimatedSize)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(item.downloaded ? FreefallTheme.live.opacity(0.9) : FreefallTheme.textTertiary)
+                    if showRadio {
+                        Image(systemName: selected ? "largecircle.fill.circle" : "circle")
+                            .foregroundStyle(selected ? Color.white : FreefallTheme.textTertiary)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            // Always allow parallel cloud downloads and instant cancellation (never blocked by isEngineBusy!).
+            if item.downloading {
+                Button {
+                    Task { await sidecar.cancelDownload(id) }
+                } label: {
+                    Image(systemName: "stop.fill")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(FreefallTheme.warning)
+                        .frame(width: 30, height: 30)
+                        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(FreefallTheme.warning.opacity(0.14)))
                 }
                 .buttonStyle(.plain)
-
-                // Always allow parallel cloud downloads (never blocked by isEngineBusy!).
-                if item.downloading {
-                    ProgressView()
-                        .controlSize(.small)
+                .help("Stop download")
+            } else if item.downloaded {
+                Button {
+                    Task { await sidecar.deleteModel(id) }
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(FreefallTheme.critical.opacity(0.9))
                         .frame(width: 30, height: 30)
-                } else if item.downloaded {
-                    Button {
-                        Task { await sidecar.deleteModel(id) }
-                    } label: {
-                        Image(systemName: "trash")
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(FreefallTheme.critical.opacity(0.9))
-                            .frame(width: 30, height: 30)
-                            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(FreefallTheme.critical.opacity(0.11)))
-                    }
-                    .buttonStyle(.plain)
-                    .help("Delete cached model (\(item.formattedSize))")
-                } else {
-                    Button {
-                        Task { await sidecar.downloadModel(id) }
-                    } label: {
-                        Image(systemName: "icloud.and.arrow.down")
-                            .font(.system(size: 13))
-                            .foregroundStyle(FreefallTheme.textPrimary)
-                            .frame(width: 30, height: 30)
-                            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.white.opacity(0.09)))
-                    }
-                    .buttonStyle(.plain)
-                    .help("Download \(title) (runs in parallel)")
+                        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(FreefallTheme.critical.opacity(0.11)))
                 }
-            }
-
-            if item.downloading {
-                if item.totalMB > 0 {
-                    ProgressView(value: item.progress, total: 1.0)
-                        .tint(Color.white)
-                } else {
-                    ProgressView()
-                        .progressViewStyle(.linear)
-                        .tint(Color.white)
+                .buttonStyle(.plain)
+                .help("Delete cached model (\(item.formattedSize))")
+            } else {
+                Button {
+                    Task { await sidecar.downloadModel(id) }
+                } label: {
+                    Image(systemName: "icloud.and.arrow.down")
+                        .font(.system(size: 13))
+                        .foregroundStyle(FreefallTheme.textPrimary)
+                        .frame(width: 30, height: 30)
+                        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.white.opacity(0.09)))
                 }
+                .buttonStyle(.plain)
+                .help("Download \(title) (runs in parallel)")
             }
         }
         .padding(11)

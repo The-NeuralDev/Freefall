@@ -45,7 +45,7 @@ struct ConversationView: View {
                     .foregroundStyle(FreefallTheme.textPrimary)
             }
 
-            Text(appState.voiceMode.orbLabel)
+            Text("Smart · Uncensored")
                 .font(.system(size: 11, design: .monospaced))
                 .foregroundStyle(FreefallTheme.textSecondary)
                 .padding(.horizontal, 9)
@@ -93,15 +93,11 @@ struct ConversationView: View {
                     .font(.system(size: 20, weight: .semibold, design: .rounded))
                     .foregroundStyle(FreefallTheme.textPrimary)
 
-                Text(
-                    appState.isUltraLowLatencyNativeAudioEnabled
-                        ? "Ultra-Low-Latency Native Audio is enabled — speaking straight through LFM2.5-Audio-1.5B."
-                        : "Running local uncensored Qwen3.5-9B with Parakeet STT and streaming Kokoro voice."
-                )
-                .font(.system(size: 13))
-                .foregroundStyle(FreefallTheme.textSecondary)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 420)
+                Text("Running local uncensored Qwen3.5-9B with Parakeet STT and streaming Kokoro voice.")
+                    .font(.system(size: 13))
+                    .foregroundStyle(FreefallTheme.textSecondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 420)
             }
 
             if !appState.isSessionActive {
@@ -125,7 +121,7 @@ struct ConversationView: View {
                     .padding(.top, 4)
                 } else if !appState.voice.sidecar.isVenvInstalled {
                     Button {
-                        Task { await appState.setupEngineAndLoadActiveMode() }
+                        Task { await appState.setupEngineAndLoadModels() }
                     } label: {
                         Label("Set Up Engine", systemImage: "arrow.down.circle.fill")
                     }
@@ -194,8 +190,8 @@ struct ConversationView: View {
                     )
 
                 HStack(spacing: 8) {
-                    if let mode = msg.mode, msg.role == .assistant {
-                        Text(mode == .nativeAudio ? "LFM2.5-Audio" : "Qwen3.5 · Kokoro")
+                    if msg.role == .assistant {
+                        Text(appState.selectedLLMModel.contains("Qwen3-8B") ? "Qwen3 · Kokoro" : "Qwen3.5 · Kokoro")
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundStyle(FreefallTheme.textTertiary)
                     }
@@ -243,7 +239,7 @@ struct ConversationView: View {
 
                 if !sidecar.isVenvInstalled && !sidecar.isSettingUp {
                     Button(sidecar.setupError.isEmpty ? "Set Up Engine" : "Retry Setup") {
-                        Task { await appState.setupEngineAndLoadActiveMode() }
+                        Task { await appState.setupEngineAndLoadModels() }
                     }
                     .buttonStyle(StudioButtonStyle(variant: .primary, compact: true))
                 }

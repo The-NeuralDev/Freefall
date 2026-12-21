@@ -1,47 +1,5 @@
 import Foundation
 
-enum VoiceMode: String, CaseIterable, Identifiable, Codable, Sendable {
-    case smartUncensored = "smart_uncensored"
-    case nativeAudio = "native_audio"
-
-    var id: String { rawValue }
-
-    var title: String {
-        switch self {
-        case .smartUncensored: "Smart Uncensored"
-        case .nativeAudio: "Native Audio"
-        }
-    }
-
-    var subtitle: String {
-        switch self {
-        case .smartUncensored: "Parakeet STT · Qwen3.5-9B Abliterated · Kokoro TTS"
-        case .nativeAudio: "LFM2.5-Audio-1.5B · Direct Audio-to-Audio"
-        }
-    }
-
-    var estimatedRAMLabel: String {
-        switch self {
-        case .smartUncensored: "~6.5–8 GB"
-        case .nativeAudio: "~1.5–2.5 GB"
-        }
-    }
-
-    var expectedLatencyLabel: String {
-        switch self {
-        case .smartUncensored: "~500–850 ms"
-        case .nativeAudio: "~150–350 ms"
-        }
-    }
-
-    var orbLabel: String {
-        switch self {
-        case .smartUncensored: "Smart · Uncensored"
-        case .nativeAudio: "Native · Ultra-Low Latency"
-        }
-    }
-}
-
 enum AppSection: String, CaseIterable, Identifiable {
     case conversation
     case models
@@ -104,28 +62,6 @@ struct LLMModelOption: Identifiable, Hashable, Sendable {
     ]
 }
 
-struct NativeModelOption: Identifiable, Hashable, Sendable {
-    let id: String
-    let label: String
-    let detail: String
-    let sizeLabel: String
-
-    static let defaults: [NativeModelOption] = [
-        NativeModelOption(
-            id: "mlx-community/LFM2.5-Audio-1.5B-5bit",
-            label: "LFM2.5 Audio 1.5B (5-bit)",
-            detail: "Best balance · Native speech-in / speech-out",
-            sizeLabel: "~1.4 GB"
-        ),
-        NativeModelOption(
-            id: "mlx-community/LFM2.5-Audio-1.5B-bf16",
-            label: "LFM2.5 Audio 1.5B (bf16)",
-            detail: "Highest fidelity · Full precision weights",
-            sizeLabel: "~3.0 GB"
-        )
-    ]
-}
-
 struct ChatMessage: Identifiable, Equatable, Sendable {
     enum Role: String, Sendable {
         case user
@@ -138,27 +74,23 @@ struct ChatMessage: Identifiable, Equatable, Sendable {
     var text: String
     let timestamp: Date
     var firstAudioMs: Double?
-    var mode: VoiceMode?
 
     init(
         id: UUID = UUID(),
         role: Role,
         text: String,
         timestamp: Date = Date(),
-        firstAudioMs: Double? = nil,
-        mode: VoiceMode? = nil
+        firstAudioMs: Double? = nil
     ) {
         self.id = id
         self.role = role
         self.text = text
         self.timestamp = timestamp
         self.firstAudioMs = firstAudioMs
-        self.mode = mode
     }
 }
 
 struct LatencyMetrics: Equatable, Sendable {
-    var mode: VoiceMode = .smartUncensored
     var sttMs: Double = 0
     var ttftMs: Double = 0
     var firstAudioMs: Double = 0
@@ -174,6 +106,7 @@ struct ModelInventoryItem: Identifiable, Decodable, Equatable, Sendable {
     let totalMB: Double
     let progress: Double
     let downloading: Bool
+    let speedMBps: Double
     let error: String
 
     enum CodingKeys: String, CodingKey {
@@ -181,6 +114,7 @@ struct ModelInventoryItem: Identifiable, Decodable, Equatable, Sendable {
         case sizeMB = "size_mb"
         case downloadedMB = "downloaded_mb"
         case totalMB = "total_mb"
+        case speedMBps = "speed_mbps"
     }
 
     init(
@@ -191,6 +125,7 @@ struct ModelInventoryItem: Identifiable, Decodable, Equatable, Sendable {
         totalMB: Double = 0,
         progress: Double = 0,
         downloading: Bool = false,
+        speedMBps: Double = 0,
         error: String = ""
     ) {
         self.id = id
@@ -200,6 +135,7 @@ struct ModelInventoryItem: Identifiable, Decodable, Equatable, Sendable {
         self.totalMB = totalMB
         self.progress = progress
         self.downloading = downloading
+        self.speedMBps = speedMBps
         self.error = error
     }
 
@@ -212,6 +148,7 @@ struct ModelInventoryItem: Identifiable, Decodable, Equatable, Sendable {
         totalMB = try c.decodeIfPresent(Double.self, forKey: .totalMB) ?? 0
         progress = try c.decodeIfPresent(Double.self, forKey: .progress) ?? (downloaded ? 1.0 : 0.0)
         downloading = try c.decode(Bool.self, forKey: .downloading)
+        speedMBps = try c.decodeIfPresent(Double.self, forKey: .speedMBps) ?? 0
         error = try c.decodeIfPresent(String.self, forKey: .error) ?? ""
     }
 
@@ -220,15 +157,24 @@ struct ModelInventoryItem: Identifiable, Decodable, Equatable, Sendable {
     }
 
     var formattedDownloadProgress: String {
+        let base: String
         if totalMB > 0 {
-            return "\(Self.formatMB(downloadedMB)) / \(Self.formatMB(totalMB))"
+            let pct = Int(min(100, max(0, (downloadedMB / totalMB) * 100.0)).rounded())
+            base = "\(Self.formatMB(downloadedMB, precise: true)) / \(Self.formatMB(totalMB, precise: true)) · \(pct)%"
+        } else if downloadedMB > 0 {
+            base = "\(Self.formatMB(downloadedMB, precise: true)) downloaded"
+        } else {
+            return "Starting download…"
         }
-        return downloadedMB > 0 ? "\(Self.formatMB(downloadedMB)) downloaded" : "Starting download…"
+        if speedMBps >= 0.05 {
+            return "\(base) · \(String(format: "%.1f MB/s", speedMBps))"
+        }
+        return base
     }
 
-    static func formatMB(_ mb: Double) -> String {
+    static func formatMB(_ mb: Double, precise: Bool = false) -> String {
         if mb >= 1024 {
-            return String(format: "%.1f GB", mb / 1024.0)
+            return String(format: precise ? "%.2f GB" : "%.1f GB", mb / 1024.0)
         }
         return String(format: "%.0f MB", max(0, mb))
     }
@@ -240,7 +186,6 @@ struct ModelInventoryResponse: Decodable, Sendable {
 
 struct SidecarHealth: Decodable, Sendable {
     let ok: Bool
-    let mode: String
     let ready: Bool
     let loading: Bool
     let loadingStage: String
@@ -250,11 +195,10 @@ struct SidecarHealth: Decodable, Sendable {
     let sttModel: String
     let llmModel: String
     let ttsModel: String
-    let nativeModel: String
     let historyTurns: Int
 
     enum CodingKeys: String, CodingKey {
-        case ok, mode, ready, loading
+        case ok, ready, loading
         case loadingStage = "loading_stage"
         case lastError = "last_error"
         case loadedModels = "loaded_models"
@@ -262,7 +206,6 @@ struct SidecarHealth: Decodable, Sendable {
         case sttModel = "stt_model"
         case llmModel = "llm_model"
         case ttsModel = "tts_model"
-        case nativeModel = "native_model"
         case historyTurns = "history_turns"
     }
 }

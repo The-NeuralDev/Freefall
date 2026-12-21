@@ -1,7 +1,7 @@
 import Foundation
 
 /// Coordinates full-duplex AudioEngine (AEC + VAD + barge-in) with the local MLX Sidecar
-/// across both Smart Uncensored and Ultra-Low-Latency Native Audio modes.
+/// using the Smart Uncensored stack (Parakeet STT → Qwen Abliterated LLM → Kokoro TTS).
 @MainActor
 final class VoiceController {
     private weak var appState: AppState?
@@ -98,28 +98,7 @@ final class VoiceController {
         appState?.orbState = .idle
     }
 
-    func switchMode(_ mode: VoiceMode) async {
-        guard let appState else { return }
-        // Stop live mic & orb immediately when changing model/mode settings.
-        if appState.isSessionActive {
-            appState.stopSession()
-        } else {
-            cancelActiveTurn()
-            appState.hideOrb()
-        }
-        appState.voiceMode = mode
-        if appState.selectedSection == .conversation {
-            appState.selectedSection = .models
-        }
-
-        guard sidecar.connectionState.isReady || sidecar.lastHealth != nil else {
-            sidecar.appendLog("Queued mode: \(mode.title) (will load when sidecar starts).")
-            return
-        }
-        await ensureModeLoaded(mode)
-    }
-
-    func ensureModeLoaded(_ mode: VoiceMode) async {
+    func ensureModelsLoaded() async {
         guard let appState else { return }
         if appState.isSessionActive {
             appState.stopSession()
@@ -142,21 +121,18 @@ final class VoiceController {
             await sidecar.start()
         }
 
-        var payload: [String: String] = ["mode": mode.rawValue]
-        if mode == .smartUncensored {
-            payload["llm_model"] = appState.selectedLLMModel
-            payload["tts_model"] = "mlx-community/Kokoro-82M-bf16"
-            payload["stt_model"] = "mlx-community/parakeet-tdt-0.6b-v3"
-        } else {
-            payload["native_model"] = appState.selectedNativeModel
-        }
+        let payload: [String: String] = [
+            "llm_model": appState.selectedLLMModel,
+            "tts_model": "mlx-community/Kokoro-82M-bf16",
+            "stt_model": "mlx-community/parakeet-tdt-0.6b-v3"
+        ]
 
         guard let body = try? JSONSerialization.data(withJSONObject: payload),
               let req = sidecar.authorizedRequest(path: "/v1/mode", method: "POST", body: body, timeout: 600) else {
             return
         }
 
-        appState.statusMessage = "Loading \(mode.title)…"
+        appState.statusMessage = "Loading Smart Uncensored stack…"
         appState.orbState = .idle
 
         do {
@@ -165,12 +141,12 @@ final class VoiceController {
                 _ = await sidecar.refreshHealth()
                 appState.statusMessage = ""
                 appState.orbState = .idle
-                sidecar.appendLog("\(mode.title) loaded and ready.")
+                sidecar.appendLog("Smart Uncensored stack loaded and ready.")
             } else {
                 let errText = String(data: data, encoding: .utf8) ?? "Model load failed"
                 appState.statusMessage = errText
                 appState.orbState = .error
-                sidecar.appendLog("ERROR loading \(mode.title): \(errText)")
+                sidecar.appendLog("ERROR loading Smart Uncensored stack: \(errText)")
             }
         } catch {
             appState.statusMessage = error.localizedDescription
@@ -184,13 +160,13 @@ final class VoiceController {
         guard !trimmed.isEmpty, let appState else { return }
 
         guard sidecar.isVenvInstalled else {
-            appState.messages.append(ChatMessage(role: .user, text: trimmed, mode: appState.voiceMode))
+            appState.messages.append(ChatMessage(role: .user, text: trimmed))
             appState.statusMessage = "Tap Set Up Engine to enable local replies."
             return
         }
 
         cancelActiveTurn()
-        appState.messages.append(ChatMessage(role: .user, text: trimmed, mode: appState.voiceMode))
+        appState.messages.append(ChatMessage(role: .user, text: trimmed))
         startTurn(audioB64: nil, text: trimmed, isVoice: false)
     }
 
@@ -228,7 +204,6 @@ final class VoiceController {
 
     private func startTurn(audioB64: String?, text: String?, isVoice: Bool) {
         guard let appState else { return }
-        let mode = appState.voiceMode
         let requestID = UUID().uuidString
         activeRequestID = requestID
         isGenerating = true
@@ -265,9 +240,8 @@ final class VoiceController {
             if let audioB64 { payload["audio_b64"] = audioB64 }
             if let text { payload["text"] = text }
 
-            let path = (mode == .nativeAudio) ? "/v1/turn/native" : "/v1/turn/smart"
             guard let body = try? JSONSerialization.data(withJSONObject: payload),
-                  let req = self.sidecar.authorizedRequest(path: path, method: "POST", body: body, timeout: 180) else {
+                  let req = self.sidecar.authorizedRequest(path: "/v1/turn/smart", method: "POST", body: body, timeout: 180) else {
                 appState.statusMessage = "Sidecar is not running."
                 appState.orbState = .error
                 return
@@ -299,7 +273,7 @@ final class VoiceController {
                         let tx = (obj["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                         if !insertedUserFromVoice && !tx.isEmpty {
                             insertedUserFromVoice = true
-                            appState.messages.append(ChatMessage(role: .user, text: tx, mode: mode))
+                            appState.messages.append(ChatMessage(role: .user, text: tx))
                         }
 
                     case "text_delta":
@@ -309,7 +283,7 @@ final class VoiceController {
                         if !insertedAssistant {
                             insertedAssistant = true
                             appState.messages.append(
-                                ChatMessage(id: assistantMsgID, role: .assistant, text: delta, firstAudioMs: firstAudioLatency, mode: mode)
+                                ChatMessage(id: assistantMsgID, role: .assistant, text: delta, firstAudioMs: firstAudioLatency)
                             )
                         } else if let idx = appState.messages.firstIndex(where: { $0.id == assistantMsgID }) {
                             appState.messages[idx].text += delta
@@ -331,7 +305,6 @@ final class VoiceController {
                         let mem = obj["memory_mb"] as? Double ?? 0
                         firstAudioLatency = firstAudio > 0 ? firstAudio : nil
                         appState.metrics = LatencyMetrics(
-                            mode: mode,
                             sttMs: stt,
                             ttftMs: ttft,
                             firstAudioMs: firstAudio,
