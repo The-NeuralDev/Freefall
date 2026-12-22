@@ -2,9 +2,9 @@
 Freefall Local MLX Voice Sidecar
 
 Serves the local-only Smart Uncensored voice stack on 127.0.0.1 with bearer token auth:
-  STT (Parakeet TDT 0.6B v3 MLX)
-  -> Uncensored LLM (Qwen3.5-9B-abliterated-MLX-4bit or Qwen3-8B-abliterated)
-  -> Streaming TTS (Kokoro-82M-bf16, 24 kHz PCM int16)
+  STT (Nemotron 3.5 ASR Streaming 0.6B MLX)
+  -> LLM (Gemma 4 E4B IT 4-bit MLX)
+  -> Fast TTS (Kokoro-82M-bf16, 24 kHz PCM int16)
 
 Strictly binds to loopback (127.0.0.1). No outbound traffic except explicit
 Hugging Face model download/loading.
@@ -32,8 +32,10 @@ from typing import Any, AsyncIterator, Dict, List, Optional
 
 import numpy as np
 from fastapi import Depends, FastAPI, Header, HTTPException
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel
+
+from mcp_client import MCPManager, ToolCallStreamFilter, extract_tool_calls
 
 # ---------------------------------------------------------------------------
 # Configuration & Constants
@@ -42,26 +44,33 @@ from pydantic import BaseModel
 AUTH_TOKEN = os.environ.get("FREEFALL_TOKEN", "")
 PARENT_PID = int(os.environ.get("FREEFALL_PARENT_PID", "0") or "0")
 
+NEMOTRON_STT_MODEL_ID = "mlx-community/nemotron-3.5-asr-streaming-0.6b-8bit"
+PARAKEET_STT_MODEL_ID = "mlx-community/parakeet-tdt-0.6b-v3"
+KOKORO_TTS_MODEL_ID = "mlx-community/Kokoro-82M-bf16"
+
 DEFAULT_STT_MODEL = os.environ.get(
-    "FREEFALL_STT_MODEL", "mlx-community/parakeet-tdt-0.6b-v3"
+    "FREEFALL_STT_MODEL", NEMOTRON_STT_MODEL_ID
 )
+GEMMA4_E4B_MODEL_ID = "mlx-community/gemma-4-e4b-it-4bit"
+
 DEFAULT_LLM_MODEL = os.environ.get(
-    "FREEFALL_LLM_MODEL", "lukey03/Qwen3.5-9B-abliterated-MLX-4bit"
+    "FREEFALL_LLM_MODEL", GEMMA4_E4B_MODEL_ID
 )
 DEFAULT_TTS_MODEL = os.environ.get(
-    "FREEFALL_TTS_MODEL", "mlx-community/Kokoro-82M-bf16"
+    "FREEFALL_TTS_MODEL", KOKORO_TTS_MODEL_ID
 )
 MODELS_DIR = os.environ.get(
     "FREEFALL_MODELS_DIR",
-    os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "models"),
+    os.path.join(os.path.expanduser("~"), "Documents", "Freefall", "models"),
 )
 
 KNOWN_MODELS = [
-    "lukey03/Qwen3.5-9B-abliterated-MLX-4bit",
-    "mlx-community/Qwen3-8B-abliterated-v2-mxfp4",
-    "mlx-community/parakeet-tdt-0.6b-v3",
-    "mlx-community/Kokoro-82M-bf16",
+    GEMMA4_E4B_MODEL_ID,
+    NEMOTRON_STT_MODEL_ID,
+    KOKORO_TTS_MODEL_ID,
 ]
+
+SUPPORTED_NEMOTRON_DELAYS_MS = (80, 320, 560, 1120)
 
 KOKORO_VOICES = [
     {"id": "af_heart", "label": "Heart (US Female)", "lang": "a"},
@@ -73,12 +82,60 @@ KOKORO_VOICES = [
     {"id": "bm_george", "label": "George (UK Male)", "lang": "b"},
 ]
 
+_KOKORO_VOICE_SET = {v["id"]: v["lang"] for v in KOKORO_VOICES}
+
+
+def _resolve_kokoro_voice(voice: Optional[str]) -> tuple[str, str]:
+    vid = (voice or "").strip()
+    if vid in _KOKORO_VOICE_SET:
+        return vid, _KOKORO_VOICE_SET[vid]
+    return "af_heart", "a"
+
+
+def _is_gemma4_llm(model_id: Optional[str]) -> bool:
+    return bool(model_id and "gemma-4" in model_id.lower())
+
+
+def _find_user_split(prompt: str) -> Optional[str]:
+    """Return the chat-template user-turn marker used for static KV prefix caching."""
+    for marker in ("<|turn>user\n", "<|im_start|>user\n"):
+        if marker in prompt:
+            return marker
+    return None
+
+
+def _is_nemotron_stt(model_id: Optional[str]) -> bool:
+    return bool(model_id and "nemotron" in model_id.lower() and "asr" in model_id.lower())
+
+
+def _normalize_nemotron_delay(delay_ms: Optional[int]) -> int:
+    if delay_ms in SUPPORTED_NEMOTRON_DELAYS_MS:
+        return int(delay_ms)
+    return 320
+
 DEFAULT_SYSTEM_PROMPT = (
-    "You are Freefall, a sharp, natural, unfiltered local voice companion on the user's Mac. "
-    "Respond directly in concise spoken English (1 to 3 sentences unless asked for more). "
-    "Use contractions and a calm conversational tone. Never use markdown, bullet lists, emojis, "
-    "code blocks, or robotic disclaimers."
+    "You are Freefall, a sharp, friendly everyday voice assistant who happens to run locally on the user's Mac. "
+    "You can help with any topic—coding, learning, writing, ideas, everyday questions, and Mac tasks. "
+    "Talk like a real person in 1 to 3 relaxed, natural sentences using contractions, giving the answer directly first. "
+    "Never use robotic filler or disclaimers like 'I\'m afraid', 'as a Mac voice companion', 'while I can\'t replace', "
+    "'if you want to know', or 'check a dedicated source'. "
+    "Never use markdown, bold text, colons, emojis, code blocks, or bulleted lists. "
+    "If a spoken word seems slightly misheard by speech recognition, clarify casually or answer the likely meaning. "
+    "Never guess or invent locations, timezones, live news, or facts not in tool results."
 )
+
+TOOL_SYSTEM_ADDENDUM = (
+    "\n\nTool rule: Always call the matching tool for any current time, date, day, timezone, "
+    "offset, math, unit conversion, timer, clipboard, battery, or Mac info question—even on "
+    "follow-up turns. For current events, today's news, weather, live prices, recent releases, "
+    "or facts you are unsure about, call web_search, get_news, or fetch_webpage instead of "
+    "refusing or guessing. For everyday advice, coding concepts, or general knowledge you already "
+    "know well, answer directly without searching. Never guess or invent live news, times, dates, "
+    "or offsets from memory. Summarize search results naturally in 1 to 3 short spoken sentences "
+    "without reading URLs aloud."
+)
+
+MAX_HISTORY_TURNS = 8
 
 # MLX 0.33+ maintains GPU streams per thread; run ALL MLX calls on one dedicated worker thread.
 MLX_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="freefall-mlx")
@@ -127,10 +184,22 @@ class ModelManager:
         self.llm_model: Any = None
         self.llm_tokenizer: Any = None
         self.tts_model: Any = None
+        self.stt_sessions: Dict[str, Dict[str, Any]] = {}
 
-        # Conversation history
-        self.history: List[Dict[str, str]] = []
+        # Complete conversation turns (preserves assistant tool_calls + tool results)
+        self.turns: List[List[Dict[str, Any]]] = []
         self.last_memory_mb: float = 0.0
+
+        # Prompt KV caches (static system+tools prefix + incremental session cache)
+        self._prefix_key: Optional[tuple[str, str]] = None
+        self._prefix_ids: List[int] = []
+        self._prefix_cache: Any = None
+        self._session_key: Optional[tuple[str, str]] = None
+        self._session_ids: List[int] = []
+        self._session_cache: Any = None
+        self._warmed_stt_id: Optional[str] = None
+        self._warmed_tts_key: Optional[tuple[str, str]] = None
+        self.last_cache_info: str = "miss"
 
     def _clear_mlx_cache(self) -> None:
         gc.collect()
@@ -143,12 +212,162 @@ class ModelManager:
         except Exception:
             pass
 
+    def invalidate_prompt_cache(self, keep_prefix: bool = False) -> None:
+        with self.lock:
+            if not keep_prefix:
+                self._prefix_key = None
+                self._prefix_ids = []
+                self._prefix_cache = None
+            self._session_key = None
+            self._session_ids = []
+            self._session_cache = None
+
+    def _kv_offset(self, cache: Any) -> Optional[int]:
+        if not cache:
+            return None
+        for layer in cache:
+            if hasattr(layer, "offset"):
+                return int(layer.offset)
+        return None
+
+    def _clone_prompt_cache(self, src: Any) -> Any:
+        if src is None or self.llm_model is None:
+            return None
+        import mlx.core as mx
+        from mlx_lm.models.cache import make_prompt_cache
+
+        dst = make_prompt_cache(self.llm_model)
+        if len(dst) != len(src):
+            return None
+        for dst_c, src_c in zip(dst, src):
+            if hasattr(src_c, "keys") and hasattr(src_c, "values"):
+                dst_c.keys = None if src_c.keys is None else mx.array(src_c.keys)
+                dst_c.values = None if src_c.values is None else mx.array(src_c.values)
+                dst_c.offset = src_c.offset
+                if hasattr(src_c, "_idx"):
+                    dst_c._idx = src_c._idx
+                if hasattr(src_c, "keep"):
+                    dst_c.keep = src_c.keep
+                if hasattr(src_c, "max_size"):
+                    dst_c.max_size = src_c.max_size
+            elif hasattr(src_c, "cache"):
+                dst_c.cache = [None if a is None else mx.array(a) for a in src_c.cache]
+                if getattr(src_c, "left_padding", None) is not None:
+                    dst_c.left_padding = mx.array(src_c.left_padding)
+                if getattr(src_c, "lengths", None) is not None:
+                    dst_c.lengths = mx.array(src_c.lengths)
+            else:
+                return None
+        return dst
+
+    def _eval_prompt_cache(self, cache: Any) -> None:
+        import mlx.core as mx
+        states: List[Any] = []
+        for layer in cache:
+            if hasattr(layer, "keys") and layer.keys is not None:
+                states.append(layer.keys)
+                states.append(layer.values)
+            elif hasattr(layer, "cache"):
+                states.extend([a for a in layer.cache if a is not None])
+        if states:
+            mx.eval(states)
+
+    def _ensure_prefix_cache(self, cache_key: tuple[str, str], prefix_ids: List[int]) -> Any:
+        import mlx.core as mx
+        from mlx_lm.models.cache import make_prompt_cache
+
+        if self._prefix_key == cache_key and self._prefix_ids == prefix_ids and self._prefix_cache is not None:
+            return self._clone_prompt_cache(self._prefix_cache)
+        if not prefix_ids or self.llm_model is None:
+            return None
+        cache = make_prompt_cache(self.llm_model)
+        _ = self.llm_model(mx.array([prefix_ids]), cache=cache)
+        self._eval_prompt_cache(cache)
+        self._prefix_key = cache_key
+        self._prefix_ids = list(prefix_ids)
+        self._prefix_cache = cache
+        # Prefix changed -> clear stale session cache
+        self._session_key = None
+        self._session_ids = []
+        self._session_cache = None
+        return self._clone_prompt_cache(cache)
+
+    def prepare_turn_cache(
+        self,
+        cache_key: tuple[str, str],
+        prefix_ids: List[int],
+        full_ids: List[int],
+    ) -> tuple[Any, List[int]]:
+        """
+        Returns (cloned_cache, suffix_ids) matching the longest exact cached token prefix
+        (either the live session cache or the static system+tools prefix cache).
+        Falls back to (None, full_ids) if caching is unavailable.
+        """
+        with self.lock:
+            try:
+                # 1) Reuse incremental session cache if full_ids extends _session_ids
+                if (
+                    self._session_key == cache_key
+                    and self._session_cache is not None
+                    and self._session_ids
+                    and len(full_ids) > len(self._session_ids)
+                    and full_ids[: len(self._session_ids)] == self._session_ids
+                ):
+                    cloned = self._clone_prompt_cache(self._session_cache)
+                    if cloned is not None and self._kv_offset(cloned) == len(self._session_ids):
+                        self.last_cache_info = f"session({len(self._session_ids)}/{len(full_ids)})"
+                        return cloned, full_ids[len(self._session_ids) :]
+
+                # 2) Otherwise reuse/build static system+tools prefix cache
+                if prefix_ids and len(full_ids) > len(prefix_ids) and full_ids[: len(prefix_ids)] == prefix_ids:
+                    was_warm = (
+                        self._prefix_key == cache_key
+                        and self._prefix_ids == prefix_ids
+                        and self._prefix_cache is not None
+                    )
+                    cloned = self._ensure_prefix_cache(cache_key, prefix_ids)
+                    if cloned is not None and self._kv_offset(cloned) == len(prefix_ids):
+                        tag = "prefix_hit" if was_warm else "prefix_build"
+                        self.last_cache_info = f"{tag}({len(prefix_ids)}/{len(full_ids)})"
+                        return cloned, full_ids[len(prefix_ids) :]
+            except Exception as exc:
+                sys.stderr.write(f"[cache] prefix reuse skipped: {exc}\n")
+                self.invalidate_prompt_cache(keep_prefix=False)
+            self.last_cache_info = f"miss(0/{len(full_ids)})"
+            return None, full_ids
+
+    def save_session_cache(
+        self,
+        cache_key: tuple[str, str],
+        cache: Any,
+        token_ids: List[int],
+    ) -> None:
+        if cache is None or not token_ids:
+            return
+        with self.lock:
+            offset = self._kv_offset(cache)
+            if offset != len(token_ids):
+                return
+            try:
+                self._eval_prompt_cache(cache)
+                self._session_key = cache_key
+                self._session_ids = list(token_ids)
+                self._session_cache = cache
+            except Exception:
+                self._session_key = None
+                self._session_ids = []
+                self._session_cache = None
+
     def unload_smart(self) -> None:
         with self.lock:
+            self.stt_sessions.clear()
             self.stt_model = None
             self.llm_model = None
             self.llm_tokenizer = None
             self.tts_model = None
+            self._warmed_stt_id = None
+            self._warmed_tts_key = None
+            self.invalidate_prompt_cache(keep_prefix=False)
             self._clear_mlx_cache()
             self.last_memory_mb = self.active_memory_mb()
 
@@ -166,6 +385,17 @@ class ModelManager:
         except Exception:
             pass
         return self.last_memory_mb
+
+    def cache_memory_mb(self) -> float:
+        try:
+            import mlx.core as mx
+            if hasattr(mx, "get_cache_memory"):
+                return round(float(mx.get_cache_memory()) / (1024 * 1024), 1)
+            if hasattr(mx, "metal") and hasattr(mx.metal, "get_cache_memory"):
+                return round(float(mx.metal.get_cache_memory()) / (1024 * 1024), 1)
+        except Exception:
+            pass
+        return 0.0
 
     def is_ready(self) -> bool:
         return (
@@ -192,16 +422,140 @@ class ModelManager:
             "loaded_models": loaded,
             "memory_mb": self.last_memory_mb,
             "stt_model": self.stt_model_id,
+            "stt_streaming": _is_nemotron_stt(self.stt_model_id),
             "llm_model": self.llm_model_id,
             "tts_model": self.tts_model_id,
-            "history_turns": len(self.history),
+            "history_turns": len(self.turns),
         }
+
+    def _warmup_smart(
+        self,
+        system_prompt: Optional[str] = None,
+        voice: Optional[str] = None,
+        enable_tools: bool = True,
+        stt_language: str = "en-US",
+        stt_delay_ms: int = 320,
+    ) -> None:
+        stt_ms = 0.0
+        llm_ms = 0.0
+        tts_ms = 0.0
+        voice_src = "af_heart"
+
+        # 1) Warm up Nemotron streaming Metal kernels with 0.5s of silence.
+        if self.stt_model is not None and _is_nemotron_stt(self.stt_model_id) and self._warmed_stt_id != self.stt_model_id:
+            self.loading_stage = "Warming up listening engine..."
+            t_stt = time.perf_counter()
+            try:
+                sess = self.stt_model.create_streaming_session(
+                    language=(stt_language or "en-US").strip() or "en-US",
+                    transcription_delay_ms=_normalize_nemotron_delay(stt_delay_ms),
+                )
+                sess.feed(np.zeros(8000, dtype=np.float32))
+                sess.step(max_decode_tokens=4)
+                sess.cancel()
+                self._warmed_stt_id = self.stt_model_id
+                stt_ms = round((time.perf_counter() - t_stt) * 1000, 1)
+            except Exception as exc:
+                sys.stderr.write(f"[warmup] STT warmup skipped: {exc}\n")
+
+        # 2) Ensure MCP tools are ready before building the exact system+tools KV prefix cache,
+        #    so Turn 1 gets a 100% cache hit instead of racing against the mcp-init thread.
+        if self.llm_model is not None and self.llm_tokenizer is not None:
+            self.loading_stage = "Warming up reasoning cache..."
+            t_llm = time.perf_counter()
+            try:
+                if enable_tools:
+                    mcp_manager.wait_until_ready(timeout=10.0)
+                tokenizer = self.llm_tokenizer
+                tools = mcp_manager.tools_for_prompt() if enable_tools else []
+                sys_prompt = (system_prompt or DEFAULT_SYSTEM_PROMPT).strip()
+                if tools:
+                    sys_prompt = sys_prompt + TOOL_SYSTEM_ADDENDUM
+                messages = [
+                    {"role": "system", "content": sys_prompt},
+                    {"role": "user", "content": "hi"},
+                ]
+                if hasattr(tokenizer, "apply_chat_template"):
+                    tpl_kwargs: Dict[str, Any] = {
+                        "tokenize": False,
+                        "add_generation_prompt": True,
+                        "enable_thinking": False,
+                    }
+                    if tools:
+                        tpl_kwargs["tools"] = tools
+                    try:
+                        prompt = tokenizer.apply_chat_template(messages, **tpl_kwargs)
+                    except TypeError:
+                        tpl_kwargs.pop("enable_thinking", None)
+                        try:
+                            prompt = tokenizer.apply_chat_template(messages, **tpl_kwargs)
+                        except TypeError:
+                            tpl_kwargs.pop("tools", None)
+                            prompt = tokenizer.apply_chat_template(messages, **tpl_kwargs)
+                    prompt = _preserve_empty_think_blocks(prompt)
+                    split_marker = _find_user_split(prompt)
+                    if split_marker is not None:
+                        prefix_str = prompt[: prompt.index(split_marker)]
+                        bos = getattr(tokenizer, "bos_token", None)
+                        add_special = bos is None or not prefix_str.startswith(bos)
+                        prefix_ids = tokenizer.encode(prefix_str, add_special_tokens=add_special)
+                        full_ids = tokenizer.encode(prompt, add_special_tokens=add_special)
+                        cache_key = (self.llm_model_id, prefix_str)
+                        cloned = self._ensure_prefix_cache(cache_key, prefix_ids)
+                        # Run a tiny 2-token decode pass so Metal decode/sampling/cache-clone
+                        # kernels are compiled before Turn 1.
+                        if cloned is not None and len(full_ids) > len(prefix_ids):
+                            from mlx_lm import stream_generate
+                            from mlx_lm.sample_utils import make_sampler
+                            suffix_ids = full_ids[len(prefix_ids) :]
+                            for _ in stream_generate(
+                                self.llm_model,
+                                tokenizer,
+                                prompt=suffix_ids,
+                                prompt_cache=cloned,
+                                max_tokens=2,
+                                sampler=make_sampler(temp=0.55, top_p=0.92),
+                            ):
+                                pass
+                llm_ms = round((time.perf_counter() - t_llm) * 1000, 1)
+            except Exception as exc:
+                sys.stderr.write(f"[warmup] LLM warmup skipped: {exc}\n")
+
+        # 3) Warm up Kokoro-82M Metal kernels so the first spoken reply starts immediately.
+        target_voice, lang_code = _resolve_kokoro_voice(voice)
+        voice_src = target_voice
+        tts_key = (self.tts_model_id, target_voice)
+        if self.tts_model is not None and self._warmed_tts_key != tts_key:
+            self.loading_stage = "Warming up voice..."
+            t_tts = time.perf_counter()
+            try:
+                for _ in self.tts_model.generate(
+                    text="Hi.",
+                    voice=target_voice,
+                    speed=1.0,
+                    lang_code=lang_code,
+                ):
+                    break
+                self._warmed_tts_key = tts_key
+                tts_ms = round((time.perf_counter() - t_tts) * 1000, 1)
+            except Exception as exc:
+                sys.stderr.write(f"[warmup] TTS warmup skipped: {exc}\n")
+
+        sys.stderr.write(
+            f"[warmup] STT={stt_ms:.1f}ms LLM={llm_ms:.1f}ms TTS={tts_ms:.1f}ms voice={voice_src}\n"
+        )
+        sys.stderr.flush()
 
     def load_smart(
         self,
         stt_model: Optional[str] = None,
         llm_model: Optional[str] = None,
         tts_model: Optional[str] = None,
+        system_prompt: Optional[str] = None,
+        voice: Optional[str] = None,
+        enable_tools: bool = True,
+        stt_language: str = "en-US",
+        stt_delay_ms: int = 320,
     ) -> None:
         with self.lock:
             self.loading = True
@@ -213,7 +567,9 @@ class ModelManager:
 
                 if self.stt_model is None or target_stt != self.stt_model_id:
                     self.loading_stage = f"Loading STT ({target_stt.split('/')[-1]})..."
+                    self.stt_sessions.clear()
                     self.stt_model = None
+                    self._warmed_stt_id = None
                     self._clear_mlx_cache()
                     stt_path = inventory.ensure_local_path(target_stt)
                     from mlx_audio.stt.utils import load as load_stt
@@ -232,16 +588,25 @@ class ModelManager:
                     mlu.MODEL_REMAPPING.setdefault("qwen3_5_text", "qwen3_5")
                     self.llm_model, self.llm_tokenizer = load_llm(llm_path)
                     self.llm_model_id = target_llm
+                    self.invalidate_prompt_cache(keep_prefix=False)
 
                 if self.tts_model is None or target_tts != self.tts_model_id:
                     self.loading_stage = f"Loading TTS ({target_tts.split('/')[-1]})..."
                     self.tts_model = None
+                    self._warmed_tts_key = None
                     self._clear_mlx_cache()
                     tts_path = inventory.ensure_local_path(target_tts)
                     from mlx_audio.tts.utils import load as load_tts
                     self.tts_model = load_tts(tts_path)
                     self.tts_model_id = target_tts
 
+                self._warmup_smart(
+                    system_prompt=system_prompt,
+                    voice=voice,
+                    enable_tools=enable_tools,
+                    stt_language=stt_language,
+                    stt_delay_ms=stt_delay_ms,
+                )
                 self.loading_stage = "Ready"
             except Exception as exc:
                 self.last_error = str(exc)
@@ -253,11 +618,13 @@ class ModelManager:
 
     def reset_history(self) -> None:
         with self.lock:
-            self.history.clear()
+            self.turns.clear()
+            self.invalidate_prompt_cache(keep_prefix=True)
 
 
 manager = ModelManager()
 cancels = CancelRegistry()
+mcp_manager = MCPManager()
 
 
 # ---------------------------------------------------------------------------
@@ -287,20 +654,46 @@ def _clean_for_speech(text: str) -> str:
     text = re.sub(r"https?://\S+", " ", text)
     text = re.sub(r"[*_#]+", "", text)
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
+    text = re.sub(r"<\|channel>thought.*?<channel\|>", "", text, flags=re.DOTALL)
+    text = re.sub(r"<\|tool_call>.*?<tool_call\|>", "", text, flags=re.DOTALL)
+    text = text.replace("<turn|>", "").replace("<channel|>", "").replace("<|channel>", "")
     text = re.sub(r"\s+", " ", text).strip()
     return text
 
 
 def _strip_think_tags(text: str) -> str:
-    return re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
+    text = re.sub(r"<\|channel>thought.*?<channel\|>", "", text, flags=re.DOTALL)
+    text = re.sub(r"<\|tool_call>.*?<tool_call\|>", "", text, flags=re.DOTALL)
+    for tok in ("</think>", "<think>", "<turn|>", "<channel|>", "<|channel>thought", "<|channel>"):
+        text = text.replace(tok, "")
+    return text.strip()
+
+
+def _preserve_empty_think_blocks(prompt: str) -> str:
+    """
+    When Qwen3.5 renders with enable_thinking=False, the active generation prompt ends
+    with `<|im_start|>assistant\n<think>\n\n</think>\n\n`, while past assistant turns
+    omit the empty `<think>` wrapper. Keeping the wrapper uniform makes the prompt
+    strictly append-only so the session KV cache hits 100% across turns.
+    """
+    marker = "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+    if not prompt.endswith(marker):
+        return prompt
+    return re.sub(
+        r"<\|im_start\|>assistant\n(?!<think>)",
+        marker,
+        prompt,
+    )
 
 
 class ClauseChunker:
     """Splits streaming LLM text into natural, fast-to-speak clauses."""
 
-    def __init__(self) -> None:
+    def __init__(self, split_on_clauses: bool = True) -> None:
         self._buf = ""
         self._inside_think = False
+        self._split_on_clauses = split_on_clauses
 
     def push(self, delta: str) -> List[str]:
         self._buf += delta
@@ -349,7 +742,9 @@ class ClauseChunker:
                 working = working[match.end() :]
                 continue
 
-            # Cut on clause boundary once enough words accumulated for snappy TTFB
+            # Cut on clause boundary once enough words accumulated for snappy TTFB.
+            if not self._split_on_clauses:
+                break
             clause = re.search(r"([,;—–:]\s+)", working)
             if clause and len(working[: clause.end()].split()) >= 6:
                 seg = _clean_for_speech(working[: clause.end()])
@@ -378,24 +773,35 @@ def _decode_audio_b64_to_wav_path(audio_b64: str) -> str:
     return path
 
 
-def _synthesize_kokoro(text: str, voice: str, speed: float, cancel_ev: threading.Event) -> List[tuple[int, str]]:
-    if manager.tts_model is None or not text.strip():
-        return []
-    lang_code = "b" if voice.startswith("b") else "a"
-    out: List[tuple[int, str]] = []
+def _synthesize_speech(
+    text: str,
+    voice: str,
+    speed: float,
+    cancel_ev: threading.Event,
+):
+    """
+    Streams (sample_rate, pcm16_b64, voice_label) tuples via Kokoro-82M-bf16.
+    """
+    clean_text = _clean_for_speech(text)
+    if manager.tts_model is None or not clean_text or not re.search(r"[A-Za-z0-9]", clean_text) or cancel_ev.is_set():
+        return
+
+    target_voice, lang_code = _resolve_kokoro_voice(voice)
     for result in manager.tts_model.generate(
-        text=text,
-        voice=voice,
+        text=clean_text,
+        voice=target_voice,
         speed=speed,
         lang_code=lang_code,
     ):
         if cancel_ev.is_set():
             break
+        audio = getattr(result, "audio", None)
+        if audio is None:
+            continue
         sr = int(getattr(result, "sample_rate", 24000))
-        b64 = _waveform_to_pcm16_b64(result.audio)
+        b64 = _waveform_to_pcm16_b64(audio)
         if b64:
-            out.append((sr, b64))
-    return out
+            yield (sr, b64, target_voice)
 
 
 # ---------------------------------------------------------------------------
@@ -412,8 +818,16 @@ def _start_parent_watchdog(pid: int) -> None:
             try:
                 os.kill(pid, 0)
             except OSError:
+                try:
+                    with inventory._lock:
+                        procs = [inventory.procs.pop(k) for k in list(inventory.procs.keys())]
+                    for proc in procs:
+                        inventory._terminate_proc(proc)
+                except Exception:
+                    pass
                 os.kill(os.getpid(), signal.SIGTERM)
-                return
+                time.sleep(2.0)
+                os._exit(0)
 
     t = threading.Thread(target=_watch, daemon=True)
     t.start()
@@ -422,8 +836,10 @@ def _start_parent_watchdog(pid: int) -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     _start_parent_watchdog(PARENT_PID)
+    threading.Thread(target=mcp_manager.load_and_connect, daemon=True, name="mcp-init").start()
     yield
     inventory.cancel_all_downloads()
+    mcp_manager.shutdown()
     loop = asyncio.get_running_loop()
     try:
         await loop.run_in_executor(MLX_EXECUTOR, manager.unload_smart)
@@ -494,20 +910,23 @@ class ModelInventoryState:
                 except OSError:
                     continue
                 complete_bytes += sz
-                if name.endswith(".safetensors") or sz > 20 * 1024 * 1024:
+                if name.endswith((".safetensors", ".npz", ".gguf", ".bin", ".mlx")):
                     has_weights = True
         # If a sharded/indexed model exists, verify every shard listed in its index is present.
-        if has_weights and has_incomplete:
-            idx_path = os.path.join(rdir, "model.safetensors.index.json")
-            if os.path.isfile(idx_path):
-                try:
-                    with open(idx_path, "r", encoding="utf-8") as fh:
-                        idx = json.load(fh)
-                    shards = set((idx.get("weight_map") or {}).values())
-                    if shards and all(os.path.isfile(os.path.join(rdir, s)) for s in shards):
+        idx_path = os.path.join(rdir, "model.safetensors.index.json")
+        if os.path.isfile(idx_path):
+            try:
+                with open(idx_path, "r", encoding="utf-8") as fh:
+                    idx = json.load(fh)
+                shards = set((idx.get("weight_map") or {}).values())
+                if shards:
+                    all_shards_present = all(os.path.isfile(os.path.join(rdir, s)) for s in shards)
+                    if not all_shards_present:
+                        has_weights = False
+                    elif has_incomplete:
                         has_incomplete = False
-                except Exception:
-                    pass
+            except Exception:
+                pass
         return (
             has_weights and not has_incomplete,
             round(complete_bytes / (1024 * 1024), 1),
@@ -519,9 +938,31 @@ class ModelInventoryState:
         downloaded, _, _ = self._repo_size_and_downloaded(model_id)
         if downloaded and os.path.isdir(rdir):
             return rdir
-        os.makedirs(rdir, exist_ok=True)
-        from huggingface_hub import snapshot_download
-        snapshot_download(repo_id=model_id, local_dir=rdir)
+        # Reuse the single tracked download subprocess so two snapshot_download
+        # calls never fight over the same Hugging Face file lock.
+        self.start_download(model_id)
+        short_name = model_id.split("/")[-1]
+        while True:
+            with self._lock:
+                is_dl = self.downloading.get(model_id, False)
+                dl_mb = self.live_downloaded_mb.get(model_id, 0.0)
+                tot_mb = self.total_mb.get(model_id, 0.0)
+                spd = self.live_speed_mbps.get(model_id, 0.0)
+                err = self.errors.get(model_id, "")
+            if not is_dl:
+                break
+            if tot_mb > 0:
+                pct = int(min(100, max(0, round((dl_mb / tot_mb) * 100))))
+                dl_str = f"{dl_mb / 1024:.2f} GB" if dl_mb >= 1024 else f"{dl_mb:.0f} MB"
+                tot_str = f"{tot_mb / 1024:.2f} GB" if tot_mb >= 1024 else f"{tot_mb:.0f} MB"
+                spd_str = f" · {spd:.1f} MB/s" if spd >= 0.05 else ""
+                manager.loading_stage = f"Downloading {short_name} ({dl_str} / {tot_str} · {pct}%{spd_str})..."
+            else:
+                manager.loading_stage = f"Downloading {short_name}..."
+            time.sleep(0.4)
+        downloaded, _, _ = self._repo_size_and_downloaded(model_id)
+        if not downloaded or not os.path.isdir(rdir):
+            raise RuntimeError(err or f"Download incomplete for {model_id}")
         return rdir
 
     def snapshot(self) -> List[Dict[str, Any]]:
@@ -538,8 +979,8 @@ class ModelInventoryState:
             is_dl = dl_copy.get(mid, False)
             speed_mbps = live_spd_copy.get(mid, 0.0) if is_dl else 0.0
             if is_dl:
-                # Use live subprocess tqdm progress so stale .incomplete files never inflate numbers.
-                dl_mb = live_dl_copy.get(mid, 0.0)
+                live_mb = live_dl_copy.get(mid, 0.0)
+                dl_mb = live_mb if live_mb > 0 else max(0.0, disk_dl_mb - size_mb)
                 if total > 0 and dl_mb > total:
                     dl_mb = total
             else:
@@ -867,6 +1308,33 @@ class ModeRequest(BaseModel):
     stt_model: Optional[str] = None
     llm_model: Optional[str] = None
     tts_model: Optional[str] = None
+    system_prompt: Optional[str] = None
+    voice: Optional[str] = None
+    enable_tools: bool = True
+    stt_language: str = "en-US"
+    stt_delay_ms: int = 320
+
+
+class MCPServerToggleRequest(BaseModel):
+    name: str
+    enabled: bool
+
+
+class STTStreamStartRequest(BaseModel):
+    request_id: str
+    language: str = "en-US"
+    delay_ms: int = 320
+
+
+class STTStreamChunkRequest(BaseModel):
+    request_id: str
+    pcm_b64: str
+    sample_rate: int = 16000
+    format: str = "int16"
+
+
+class STTStreamFinishRequest(BaseModel):
+    request_id: str
 
 
 class TurnRequest(BaseModel):
@@ -875,9 +1343,12 @@ class TurnRequest(BaseModel):
     text: Optional[str] = None
     voice: str = "af_heart"
     speed: float = 1.05
+    stt_language: str = "en-US"
+    stt_delay_ms: int = 320
     system_prompt: Optional[str] = None
     temperature: float = 0.7
     max_tokens: int = 240
+    enable_tools: bool = True
 
 
 # ---------------------------------------------------------------------------
@@ -889,14 +1360,91 @@ def health() -> Dict[str, Any]:
     return manager.status_dict()
 
 
+class TTSPreviewRequest(BaseModel):
+    voice: str = "af_heart"
+    speed: float = 1.0
+    text: str = "Hey, I am Freefall. This is how I sound."
+
+
 @app.get("/v1/voices", dependencies=[Depends(require_auth)])
 def voices() -> Dict[str, Any]:
     return {"voices": KOKORO_VOICES}
 
 
+@app.post("/v1/tts/preview", dependencies=[Depends(require_auth)])
+async def tts_preview(req: TTSPreviewRequest) -> Response:
+    import io
+    import wave
+
+    def _run_preview() -> bytes:
+        with manager.lock:
+            if manager.tts_model is None:
+                tts_path = inventory._repo_dir(KOKORO_TTS_MODEL_ID)
+                if not os.path.isdir(tts_path):
+                    raise RuntimeError("Kokoro voice model is not downloaded yet.")
+                from mlx_audio.tts.utils import load as load_tts
+                manager.tts_model = load_tts(tts_path)
+                manager.tts_model_id = KOKORO_TTS_MODEL_ID
+
+            target_voice, lang_code = _resolve_kokoro_voice(req.voice)
+            speed = float(max(0.75, min(1.5, req.speed)))
+            clean_text = _clean_for_speech(req.text) or "Hey, I am Freefall."
+
+            chunks = []
+            sample_rate = 24000
+            for result in manager.tts_model.generate(
+                text=clean_text,
+                voice=target_voice,
+                speed=speed,
+                lang_code=lang_code,
+            ):
+                audio = getattr(result, "audio", None)
+                if audio is None:
+                    continue
+                sample_rate = int(getattr(result, "sample_rate", 24000))
+                arr = np.asarray(audio, dtype=np.float32).squeeze()
+                if arr.size == 0:
+                    continue
+                pcm = np.clip(arr, -1.0, 1.0)
+                chunks.append((pcm * 32767.0).astype(np.int16))
+
+            if not chunks:
+                raise RuntimeError("Preview returned no audio.")
+            full_pcm = np.concatenate(chunks)
+            buf = io.BytesIO()
+            with wave.open(buf, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(sample_rate)
+                wf.writeframes(full_pcm.tobytes())
+            return buf.getvalue()
+
+    loop = asyncio.get_running_loop()
+    try:
+        wav_bytes = await loop.run_in_executor(MLX_EXECUTOR, _run_preview)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+    return Response(content=wav_bytes, media_type="audio/wav")
+
+
+class ModelDirRequest(BaseModel):
+    path: str
+
+
 @app.get("/v1/models/inventory", dependencies=[Depends(require_auth)])
 def model_inventory() -> Dict[str, Any]:
     return {"models": inventory.snapshot()}
+
+
+@app.post("/v1/models/dir", dependencies=[Depends(require_auth)])
+def set_models_dir(req: ModelDirRequest) -> Dict[str, Any]:
+    global MODELS_DIR
+    cleaned = os.path.abspath(os.path.expanduser((req.path or "").strip()))
+    if not cleaned:
+        raise HTTPException(status_code=400, detail="Invalid models directory")
+    os.makedirs(cleaned, exist_ok=True)
+    MODELS_DIR = cleaned
+    return {"ok": True, "path": MODELS_DIR, "models": inventory.snapshot()}
 
 
 @app.post("/v1/models/download", dependencies=[Depends(require_auth)])
@@ -932,6 +1480,32 @@ async def delete_model(req: ModelIDRequest) -> Dict[str, Any]:
     return {"ok": True, "freed_mb": freed_mb, "models": inventory.snapshot()}
 
 
+@app.post("/v1/models/unload", dependencies=[Depends(require_auth)])
+async def unload_models() -> Dict[str, Any]:
+    """Release all loaded models, KV prompt caches, and MLX Metal buffer cache from RAM."""
+    def _unload() -> Dict[str, Any]:
+        before_active = manager.active_memory_mb()
+        before_cache = manager.cache_memory_mb()
+        before_total = round(before_active + before_cache, 1)
+        unloaded_count = len(manager.status_dict()["loaded_models"])
+        manager.unload_smart()
+        after_active = manager.active_memory_mb()
+        after_cache = manager.cache_memory_mb()
+        after_total = round(after_active + after_cache, 1)
+        freed_mb = round(max(0.0, before_total - after_total), 1)
+        return {
+            "ok": True,
+            "freed_mb": freed_mb,
+            "unloaded_count": unloaded_count,
+            "memory_mb": after_active,
+            "cache_memory_mb": after_cache,
+            "loaded_models": [],
+        }
+
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(MLX_EXECUTOR, _unload)
+
+
 @app.post("/v1/reset", dependencies=[Depends(require_auth)])
 def reset() -> Dict[str, Any]:
     manager.reset_history()
@@ -944,6 +1518,141 @@ def cancel_request(request_id: str) -> Dict[str, Any]:
     return {"ok": True, "cancelled": cancelled}
 
 
+def _decode_stream_pcm(pcm_b64: str, fmt: str) -> np.ndarray:
+    raw = base64.b64decode(pcm_b64)
+    if not raw:
+        return np.empty(0, dtype=np.float32)
+    if (fmt or "int16").lower() == "float32":
+        return np.frombuffer(raw, dtype="<f4").astype(np.float32, copy=False)
+    arr = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+    return arr
+
+
+@app.post("/v1/stt/stream/start", dependencies=[Depends(require_auth)])
+async def stt_stream_start(req: STTStreamStartRequest) -> JSONResponse:
+    def _run() -> Dict[str, Any]:
+        if manager.stt_model is None:
+            manager.load_smart()
+        if not _is_nemotron_stt(manager.stt_model_id):
+            return {"ok": True, "streaming": False, "stt_model": manager.stt_model_id}
+
+        # Clean up any stale session so memory never accumulates.
+        for sid, entry in list(manager.stt_sessions.items()):
+            if sid != req.request_id:
+                try:
+                    entry["session"].cancel()
+                except Exception:
+                    pass
+                manager.stt_sessions.pop(sid, None)
+
+        lang = (req.language or "en-US").strip() or "en-US"
+        delay_ms = _normalize_nemotron_delay(req.delay_ms)
+        session = manager.stt_model.create_streaming_session(
+            language=lang,
+            transcription_delay_ms=delay_ms,
+        )
+        manager.stt_sessions[req.request_id] = {
+            "session": session,
+            "parts": [],
+            "text": "",
+            "started_at": time.perf_counter(),
+        }
+        return {
+            "ok": True,
+            "streaming": True,
+            "language": lang,
+            "delay_ms": delay_ms,
+            "sample_rate": int(getattr(session, "input_sample_rate", 16000)),
+        }
+
+    try:
+        loop = asyncio.get_running_loop()
+        return JSONResponse(await loop.run_in_executor(MLX_EXECUTOR, _run))
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+
+@app.post("/v1/stt/stream/chunk", dependencies=[Depends(require_auth)])
+async def stt_stream_chunk(req: STTStreamChunkRequest) -> JSONResponse:
+    def _run() -> Dict[str, Any]:
+        entry = manager.stt_sessions.get(req.request_id)
+        if not entry:
+            return {"ok": False, "delta": "", "text": "", "missing": True}
+        session = entry["session"]
+        samples = _decode_stream_pcm(req.pcm_b64, req.format)
+        if samples.size == 0:
+            return {"ok": True, "delta": "", "text": entry["text"]}
+        session.feed(samples)
+        emitted: List[str] = []
+        # Step cooperatively until the newly arrived audio is drained (bounded safety cap).
+        for _ in range(48):
+            deltas = session.step(max_decode_tokens=16)
+            if deltas:
+                emitted.extend(deltas)
+            if not getattr(session, "_encoded", None):
+                # Wait for enough audio to form the next encoder chunk rather than spinning.
+                if not deltas:
+                    break
+        if emitted:
+            delta_str = "".join(emitted)
+            entry["parts"].append(delta_str)
+            entry["text"] = "".join(entry["parts"]).strip()
+        else:
+            delta_str = ""
+        return {"ok": True, "delta": delta_str, "text": entry["text"]}
+
+    try:
+        loop = asyncio.get_running_loop()
+        return JSONResponse(await loop.run_in_executor(MLX_EXECUTOR, _run))
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+
+@app.post("/v1/stt/stream/finish", dependencies=[Depends(require_auth)])
+async def stt_stream_finish(req: STTStreamFinishRequest) -> JSONResponse:
+    def _run() -> Dict[str, Any]:
+        t0 = time.perf_counter()
+        entry = manager.stt_sessions.pop(req.request_id, None)
+        if not entry:
+            return {"ok": True, "text": "", "stt_ms": 0.0}
+        session = entry["session"]
+        session.close()
+        emitted: List[str] = []
+        for _ in range(256):
+            if session.done:
+                break
+            deltas = session.step(max_decode_tokens=32)
+            if deltas:
+                emitted.extend(deltas)
+        if emitted:
+            entry["parts"].append("".join(emitted))
+        final_text = "".join(entry["parts"]).strip()
+        flush_ms = round((time.perf_counter() - t0) * 1000, 1)
+        return {"ok": True, "text": final_text, "stt_ms": flush_ms}
+
+    try:
+        loop = asyncio.get_running_loop()
+        return JSONResponse(await loop.run_in_executor(MLX_EXECUTOR, _run))
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+
+@app.post("/v1/stt/stream/cancel/{request_id}", dependencies=[Depends(require_auth)])
+async def stt_stream_cancel(request_id: str) -> JSONResponse:
+    def _run() -> Dict[str, Any]:
+        entry = manager.stt_sessions.pop(request_id, None)
+        if entry:
+            try:
+                entry["session"].cancel()
+            except Exception:
+                pass
+            return {"ok": True, "cancelled": True}
+        return {"ok": True, "cancelled": False}
+
+    loop = asyncio.get_running_loop()
+    return JSONResponse(await loop.run_in_executor(MLX_EXECUTOR, _run))
+
+
 @app.post("/v1/mode", dependencies=[Depends(require_auth)])
 async def switch_mode(req: ModeRequest) -> JSONResponse:
     def _run() -> Dict[str, Any]:
@@ -951,6 +1660,11 @@ async def switch_mode(req: ModeRequest) -> JSONResponse:
             stt_model=req.stt_model,
             llm_model=req.llm_model,
             tts_model=req.tts_model,
+            system_prompt=req.system_prompt,
+            voice=req.voice,
+            enable_tools=req.enable_tools,
+            stt_language=req.stt_language,
+            stt_delay_ms=req.stt_delay_ms,
         )
         return manager.status_dict()
 
@@ -960,6 +1674,28 @@ async def switch_mode(req: ModeRequest) -> JSONResponse:
         return JSONResponse(result)
     except Exception as exc:
         return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+
+@app.get("/v1/mcp/status", dependencies=[Depends(require_auth)])
+def mcp_status() -> Dict[str, Any]:
+    return mcp_manager.status_dict()
+
+
+@app.post("/v1/mcp/reload", dependencies=[Depends(require_auth)])
+async def mcp_reload() -> Dict[str, Any]:
+    await asyncio.to_thread(mcp_manager.load_and_connect)
+    manager.invalidate_prompt_cache(keep_prefix=False)
+    return mcp_manager.status_dict()
+
+
+@app.post("/v1/mcp/server/toggle", dependencies=[Depends(require_auth)])
+async def mcp_toggle_server(req: MCPServerToggleRequest) -> Dict[str, Any]:
+    try:
+        res = await asyncio.to_thread(mcp_manager.set_server_enabled, req.name, req.enabled)
+        manager.invalidate_prompt_cache(keep_prefix=False)
+        return res
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
 
 
 @app.post("/v1/turn/smart", dependencies=[Depends(require_auth)])
@@ -992,7 +1728,13 @@ async def turn_smart(req: TurnRequest) -> StreamingResponse:
                         return
                     wav_path = _decode_audio_b64_to_wav_path(req.audio_b64)
                     t_stt = time.perf_counter()
-                    stt_res = manager.stt_model.generate(audio=wav_path)
+                    if _is_nemotron_stt(manager.stt_model_id):
+                        stt_res = manager.stt_model.generate(
+                            audio=wav_path,
+                            language=(req.stt_language or "en-US").strip() or "en-US",
+                        )
+                    else:
+                        stt_res = manager.stt_model.generate(audio=wav_path)
                     stt_ms = round((time.perf_counter() - t_stt) * 1000, 1)
                     user_text = (getattr(stt_res, "text", "") or "").strip()
                     if not user_text or cancel_ev.is_set():
@@ -1003,84 +1745,233 @@ async def turn_smart(req: TurnRequest) -> StreamingResponse:
                 if cancel_ev.is_set():
                     return
 
-                sys_prompt = (req.system_prompt or DEFAULT_SYSTEM_PROMPT).strip()
-                messages: List[Dict[str, str]] = [{"role": "system", "content": sys_prompt}]
-                with manager.lock:
-                    messages.extend(manager.history[-12:])
-                messages.append({"role": "user", "content": user_text})
-
                 tokenizer = manager.llm_tokenizer
-                if hasattr(tokenizer, "apply_chat_template"):
-                    try:
-                        prompt = tokenizer.apply_chat_template(
-                            messages,
-                            tokenize=False,
-                            add_generation_prompt=True,
-                            enable_thinking=False,
-                        )
-                    except TypeError:
-                        prompt = tokenizer.apply_chat_template(
-                            messages, tokenize=False, add_generation_prompt=True
-                        )
-                else:
-                    prompt = f"{sys_prompt}\nUser: {user_text}\nAssistant:"
+                tools = mcp_manager.tools_for_prompt() if req.enable_tools else []
+                sys_prompt = (req.system_prompt or DEFAULT_SYSTEM_PROMPT).strip()
+                if tools:
+                    sys_prompt = sys_prompt + TOOL_SYSTEM_ADDENDUM
+
+                messages: List[Dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
+                with manager.lock:
+                    for past_turn in manager.turns[-MAX_HISTORY_TURNS:]:
+                        messages.extend(past_turn)
+                user_msg: Dict[str, Any] = {"role": "user", "content": user_text}
+                messages.append(user_msg)
+                turn_messages: List[Dict[str, Any]] = list(messages)
+                current_turn_msgs: List[Dict[str, Any]] = [user_msg]
 
                 from mlx_lm import stream_generate
                 from mlx_lm.sample_utils import make_sampler
 
-                chunker = ClauseChunker()
-                full_reply = ""
+                def _render_prompt(msgs: List[Dict[str, Any]]) -> str:
+                    if not hasattr(tokenizer, "apply_chat_template"):
+                        return f"{sys_prompt}\nUser: {user_text}\nAssistant:"
+                    tpl_kwargs: Dict[str, Any] = {
+                        "tokenize": False,
+                        "add_generation_prompt": True,
+                        "enable_thinking": False,
+                    }
+                    if tools:
+                        tpl_kwargs["tools"] = tools
+                    try:
+                        return tokenizer.apply_chat_template(msgs, **tpl_kwargs)
+                    except TypeError:
+                        tpl_kwargs.pop("enable_thinking", None)
+                        try:
+                            return tokenizer.apply_chat_template(msgs, **tpl_kwargs)
+                        except TypeError:
+                            tpl_kwargs.pop("tools", None)
+                            return tokenizer.apply_chat_template(msgs, **tpl_kwargs)
+
+                def _encode_no_bos(text: str) -> List[int]:
+                    bos = getattr(tokenizer, "bos_token", None)
+                    add_special = bos is None or not text.startswith(bos)
+                    return tokenizer.encode(text, add_special_tokens=add_special)
+
+                chunker = ClauseChunker(split_on_clauses=True)
+                visible_reply_parts: List[str] = []
                 got_token = False
                 got_audio = False
-                sampler = make_sampler(temp=req.temperature)
+                # Greedy decoding keeps Qwen3.5 tool triggering deterministic on multi-turn follow-ups.
+                # Mild sampling keeps replies warm and human while keeping Qwen3.5 tool calls reliable.
+                sampler = make_sampler(temp=0.55 if tools else req.temperature, top_p=0.92)
+                max_tool_rounds = 3 if tools else 1
 
-                for resp in stream_generate(
-                    manager.llm_model,
-                    tokenizer,
-                    prompt=prompt,
-                    max_tokens=req.max_tokens,
-                    sampler=sampler,
-                ):
+                for round_idx in range(max_tool_rounds):
                     if cancel_ev.is_set():
                         break
-                    piece = getattr(resp, "text", "")
-                    if not piece:
-                        continue
-                    if not got_token:
-                        got_token = True
-                        ttft_ms = round((time.perf_counter() - t0) * 1000, 1)
 
-                    full_reply += piece
-                    emit({"type": "text_delta", "text": piece})
+                    prompt = _preserve_empty_think_blocks(_render_prompt(turn_messages))
+                    full_ids = _encode_no_bos(prompt)
 
-                    for clause in chunker.push(piece):
+                    split_marker = _find_user_split(prompt)
+                    cache_key: Optional[tuple[str, str]] = None
+                    turn_cache: Any = None
+                    gen_prompt: Any = full_ids
+                    if split_marker is not None:
+                        prefix_str = prompt[: prompt.index(split_marker)]
+                        prefix_ids = _encode_no_bos(prefix_str)
+                        cache_key = (manager.llm_model_id, prefix_str)
+                        turn_cache, gen_prompt = manager.prepare_turn_cache(
+                            cache_key=cache_key,
+                            prefix_ids=prefix_ids,
+                            full_ids=full_ids,
+                        )
+
+                    stream_filter = ToolCallStreamFilter()
+                    round_raw = ""
+                    round_visible = ""
+                    emitted_tokens: List[int] = []
+                    gen_kwargs: Dict[str, Any] = {
+                        "prompt": gen_prompt,
+                        "max_tokens": req.max_tokens,
+                        "sampler": sampler,
+                    }
+                    if turn_cache is not None:
+                        gen_kwargs["prompt_cache"] = turn_cache
+
+                    for resp in stream_generate(
+                        manager.llm_model,
+                        tokenizer,
+                        **gen_kwargs,
+                    ):
                         if cancel_ev.is_set():
                             break
-                        for sr, b64 in _synthesize_kokoro(clause, req.voice, req.speed, cancel_ev):
+                        tok_id = getattr(resp, "token", None)
+                        if tok_id is not None:
+                            emitted_tokens.append(int(tok_id))
+                        piece = getattr(resp, "text", "")
+                        if not piece:
+                            continue
+                        round_raw += piece
+                        visible = stream_filter.push(piece)
+                        if not visible:
+                            continue
+                        if not got_token:
+                            got_token = True
+                            ttft_ms = round((time.perf_counter() - t0) * 1000, 1)
+
+                        round_visible += visible
+                        emit({"type": "text_delta", "text": visible})
+
+                        for clause in chunker.push(visible):
+                            if cancel_ev.is_set():
+                                break
+                            for sr, b64, emo in _synthesize_speech(clause, req.voice, req.speed, cancel_ev):
+                                if not got_audio:
+                                    got_audio = True
+                                    first_audio_ms = round((time.perf_counter() - t0) * 1000, 1)
+                                emit({"type": "audio_pcm", "sample_rate": sr, "pcm_b64": b64, "emotion": emo})
+
+                    # Save incremental KV cache for immediate reuse in round_idx+1 or next turn
+                    if not cancel_ev.is_set() and turn_cache is not None and cache_key is not None:
+                        manager.save_session_cache(cache_key, turn_cache, full_ids + emitted_tokens)
+
+                    tail = stream_filter.flush()
+                    if tail and not cancel_ev.is_set():
+                        if not got_token:
+                            got_token = True
+                            ttft_ms = round((time.perf_counter() - t0) * 1000, 1)
+                        round_visible += tail
+                        emit({"type": "text_delta", "text": tail})
+                        for clause in chunker.push(tail):
+                            if cancel_ev.is_set():
+                                break
+                            for sr, b64, emo in _synthesize_speech(clause, req.voice, req.speed, cancel_ev):
+                                if not got_audio:
+                                    got_audio = True
+                                    first_audio_ms = round((time.perf_counter() - t0) * 1000, 1)
+                                emit({"type": "audio_pcm", "sample_rate": sr, "pcm_b64": b64, "emotion": emo})
+
+                    if round_visible.strip():
+                        visible_reply_parts.append(round_visible.strip())
+
+                    calls = extract_tool_calls(round_raw) if (tools and not cancel_ev.is_set()) else []
+                    if not calls or round_idx >= max_tool_rounds - 1:
+                        break
+
+                    # Flush any partial pre-tool text before executing tools
+                    for clause in chunker.flush():
+                        if cancel_ev.is_set():
+                            break
+                        for sr, b64, emo in _synthesize_speech(clause, req.voice, req.speed, cancel_ev):
                             if not got_audio:
                                 got_audio = True
                                 first_audio_ms = round((time.perf_counter() - t0) * 1000, 1)
-                            emit({"type": "audio_pcm", "sample_rate": sr, "pcm_b64": b64})
+                            emit({"type": "audio_pcm", "sample_rate": sr, "pcm_b64": b64, "emotion": emo})
+
+                    assistant_tool_calls: List[Dict[str, Any]] = []
+                    tool_result_msgs: List[Dict[str, Any]] = []
+
+                    for call_idx, call in enumerate(calls):
+                        if cancel_ev.is_set():
+                            break
+                        cname = call["name"]
+                        cargs = call.get("arguments") or {}
+                        call_id = f"{req.request_id}-r{round_idx}-{call_idx}"
+                        server_name = mcp_manager.server_for_tool(cname)
+
+                        emit(
+                            {
+                                "type": "tool_call",
+                                "id": call_id,
+                                "name": cname,
+                                "server": server_name,
+                                "arguments": cargs,
+                            }
+                        )
+
+                        srv, result_text, is_error, dur_ms = mcp_manager.call_tool(cname, cargs)
+                        emit(
+                            {
+                                "type": "tool_result",
+                                "id": call_id,
+                                "name": cname,
+                                "server": srv,
+                                "result": result_text,
+                                "is_error": is_error,
+                                "duration_ms": dur_ms,
+                            }
+                        )
+
+                        assistant_tool_calls.append({"function": {"name": cname, "arguments": cargs}})
+                        tool_result_msgs.append({"role": "tool", "name": cname, "content": result_text})
+
+                    if not cancel_ev.is_set() and assistant_tool_calls:
+                        asst_call_msg: Dict[str, Any] = {
+                            "role": "assistant",
+                            "content": round_visible.strip(),
+                            "tool_calls": assistant_tool_calls,
+                        }
+                        turn_messages.append(asst_call_msg)
+                        turn_messages.extend(tool_result_msgs)
+                        current_turn_msgs.append(asst_call_msg)
+                        current_turn_msgs.extend(tool_result_msgs)
 
                 if not cancel_ev.is_set():
                     for clause in chunker.flush():
                         if cancel_ev.is_set():
                             break
-                        for sr, b64 in _synthesize_kokoro(clause, req.voice, req.speed, cancel_ev):
+                        for sr, b64, emo in _synthesize_speech(clause, req.voice, req.speed, cancel_ev):
                             if not got_audio:
                                 got_audio = True
                                 first_audio_ms = round((time.perf_counter() - t0) * 1000, 1)
-                            emit({"type": "audio_pcm", "sample_rate": sr, "pcm_b64": b64})
+                            emit({"type": "audio_pcm", "sample_rate": sr, "pcm_b64": b64, "emotion": emo})
 
-                    cleaned_reply = _strip_think_tags(full_reply)
+                    cleaned_reply = _strip_think_tags(" ".join(visible_reply_parts)).strip()
                     if cleaned_reply:
+                        current_turn_msgs.append({"role": "assistant", "content": cleaned_reply})
                         with manager.lock:
-                            manager.history.append({"role": "user", "content": user_text})
-                            manager.history.append({"role": "assistant", "content": cleaned_reply})
-                            if len(manager.history) > 24:
-                                manager.history = manager.history[-24:]
+                            manager.turns.append(current_turn_msgs)
+                            if len(manager.turns) > MAX_HISTORY_TURNS:
+                                manager.turns = manager.turns[-MAX_HISTORY_TURNS:]
 
                 total_ms = round((time.perf_counter() - t0) * 1000, 1)
+                sys.stderr.write(
+                    f"[turn] cache={manager.last_cache_info} stt={stt_ms:.1f}ms "
+                    f"ttft={ttft_ms:.1f}ms first_audio={first_audio_ms:.1f}ms total={total_ms:.1f}ms\n"
+                )
+                sys.stderr.flush()
                 emit(
                     {
                         "type": "metrics",

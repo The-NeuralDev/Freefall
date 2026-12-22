@@ -20,11 +20,17 @@ final class AudioEngine {
     private let captureFormat: AVAudioFormat
     private let playbackFormat: AVAudioFormat
 
-    private var isRunning = false
+    private var isRunning: Bool { engine.isRunning }
+    private var wantsRunning = false
+    private var isReconfiguring = false
     private var isFadingOut = false
+    private var loggedFirstFrame = false
+    private var configChangeObserver: NSObjectProtocol?
+    private var configRestartTask: Task<Void, Never>?
 
     // Exact playback tracking (fixes the old prototype's out-of-sync speaking state)
     private var pendingBuffers: Int = 0
+    private var playbackGeneration: Int = 0
     private(set) var isPlayingAudio = false
 
     // VAD state with generous 900 ms pre-roll ring buffer so leading syllables are never cut
@@ -44,10 +50,13 @@ final class AudioEngine {
     var aecEnabled = true
     var vadThreshold: Float = 0.015
     var endOfTurnSilenceMs: Int = 650
+    var emitWAVOnUtteranceEnd = true
 
     // Callbacks
     var onMetrics: ((_ level: Float, _ pitch: Float, _ isSpeech: Bool) -> Void)?
     var onSpeechStarted: (() -> Void)?
+    var onSpeechFrame: (([Float]) -> Void)?
+    var onSpeechEnded: (() -> Void)?
     var onUtteranceCompleted: ((Data) -> Void)?
     var onBargeIn: (() -> Void)?
     var onPlaybackStateChanged: ((Bool) -> Void)?
@@ -71,31 +80,73 @@ final class AudioEngine {
     }
 
     func start() throws {
-        guard !isRunning else { return }
+        wantsRunning = true
+        installConfigChangeObserverIfNeeded()
+        if engine.isRunning { return }
+        loggedFirstFrame = false
 
-        let input = engine.inputNode
-        if aecEnabled {
+        do {
+            try configureAndStart(useAEC: aecEnabled)
+        } catch {
+            guard aecEnabled else {
+                wantsRunning = false
+                removeConfigChangeObserver()
+                throw error
+            }
+            onDebugLog?("AEC start failed (\(error.localizedDescription)); retrying without VoiceProcessingIO.")
             do {
-                try input.setVoiceProcessingEnabled(true)
-                if #available(macOS 14.0, *) {
-                    var duck = input.voiceProcessingOtherAudioDuckingConfiguration
-                    duck.duckingLevel = .min
-                    duck.enableAdvancedDucking = false
-                    input.voiceProcessingOtherAudioDuckingConfiguration = duck
-                }
-            } catch {
-                aecEnabled = false
+                try configureAndStart(useAEC: false)
+            } catch let fallbackError {
+                wantsRunning = false
+                removeConfigChangeObserver()
+                throw fallbackError
             }
         }
+    }
+
+    private func configureAndStart(useAEC: Bool) throws {
+        isReconfiguring = true
+        defer { isReconfiguring = false }
+
+        let input = engine.inputNode
+        input.removeTap(onBus: 0)
+        if engine.isRunning {
+            engine.stop()
+        }
+
+        var usingAEC = false
+        if useAEC {
+            if input.isVoiceProcessingEnabled {
+                usingAEC = true
+            } else {
+                do {
+                    try input.setVoiceProcessingEnabled(true)
+                    if #available(macOS 14.0, *) {
+                        var duck = input.voiceProcessingOtherAudioDuckingConfiguration
+                        duck.duckingLevel = .min
+                        duck.enableAdvancedDucking = false
+                        input.voiceProcessingOtherAudioDuckingConfiguration = duck
+                    }
+                    usingAEC = true
+                } catch {
+                    onDebugLog?("VoiceProcessingIO enable error: \(error.localizedDescription)")
+                    usingAEC = false
+                }
+            }
+        } else if input.isVoiceProcessingEnabled {
+            try? input.setVoiceProcessingEnabled(false)
+        }
+
+        // Reconnect playback graph AFTER toggling VoiceProcessingIO so the I/O unit format stays in sync.
+        engine.disconnectNodeOutput(player)
+        engine.connect(player, to: engine.mainMixerNode, format: playbackFormat)
 
         let inputFormat = input.outputFormat(forBus: 0)
         guard inputFormat.channelCount > 0, inputFormat.sampleRate > 0 else {
             throw AudioEngineError.formatUnavailable
         }
 
-        input.removeTap(onBus: 0)
-
-        onDebugLog?("Mic started: \(Int(inputFormat.sampleRate)) Hz, \(inputFormat.channelCount) ch, AEC=\(aecEnabled ? "on" : "off")")
+        onDebugLog?("Mic started: \(Int(inputFormat.sampleRate)) Hz, \(inputFormat.channelCount) ch, AEC=\(usingAEC ? "on" : "off")")
 
         // Copy raw hardware buffer off the audio thread, then extract mono 16 kHz directly
         // (bypasses AVAudioConverter silently zeroing 7-channel MacBook VoiceProcessingIO layouts).
@@ -108,15 +159,62 @@ final class AudioEngine {
 
         engine.prepare()
         try engine.start()
-        isRunning = true
+
+        guard engine.isRunning else {
+            input.removeTap(onBus: 0)
+            throw AudioEngineError.formatUnavailable
+        }
+    }
+
+    private func installConfigChangeObserverIfNeeded() {
+        guard configChangeObserver == nil else { return }
+        configChangeObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleConfigurationChange()
+            }
+        }
+    }
+
+    private func removeConfigChangeObserver() {
+        configRestartTask?.cancel()
+        configRestartTask = nil
+        if let observer = configChangeObserver {
+            NotificationCenter.default.removeObserver(observer)
+            configChangeObserver = nil
+        }
+    }
+
+    private func handleConfigurationChange() {
+        guard wantsRunning, !isReconfiguring else { return }
+        onDebugLog?("Audio configuration changed — restarting AVAudioEngine…")
+        configRestartTask?.cancel()
+        configRestartTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(180))
+            guard let self, self.wantsRunning, !self.isReconfiguring else { return }
+            if !self.engine.isRunning {
+                do {
+                    try self.configureAndStart(useAEC: self.aecEnabled)
+                } catch {
+                    self.onDebugLog?("Audio restart after config change failed (\(error.localizedDescription)); trying without AEC.")
+                    try? self.configureAndStart(useAEC: false)
+                }
+            }
+        }
     }
 
     func stop() {
-        guard isRunning else { return }
+        wantsRunning = false
+        removeConfigChangeObserver()
         engine.inputNode.removeTap(onBus: 0)
         stopPlaybackImmediate()
-        engine.stop()
-        isRunning = false
+        if engine.isRunning {
+            engine.stop()
+        }
+        loggedFirstFrame = false
         resetVAD()
     }
 
@@ -139,7 +237,19 @@ final class AudioEngine {
     }
 
     func enqueuePCM16(data: Data, sampleRate: Int = 24_000) {
-        guard isRunning else { return }
+        guard wantsRunning else { return }
+        if !engine.isRunning {
+            onDebugLog?("Playback requested while AVAudioEngine was stopped — restarting engine…")
+            do {
+                try configureAndStart(useAEC: aecEnabled)
+            } catch {
+                try? configureAndStart(useAEC: false)
+            }
+        }
+        guard engine.isRunning else {
+            onDebugLog?("Playback skipped: AVAudioEngine is not running.")
+            return
+        }
         let sampleCount = data.count / MemoryLayout<Int16>.size
         guard sampleCount > 0 else { return }
 
@@ -157,6 +267,10 @@ final class AudioEngine {
             }
         }
 
+        if isFadingOut {
+            // Flush any queued tail from the cancelled turn instead of splicing it before new audio.
+            stopPlaybackImmediate()
+        }
         // Tiny 4 ms fade-in ONLY when starting from silence — never dip between
         // consecutive streaming chunks (which caused audible "broken" pops mid-word).
         if !isPlayingAudio {
@@ -165,11 +279,7 @@ final class AudioEngine {
                 dst[i] *= Float(i) / Float(max(1, fadeLen))
             }
         }
-
-        if isFadingOut {
-            isFadingOut = false
-            player.volume = 1.0
-        }
+        let gen = playbackGeneration
         pendingBuffers += 1
         let wasPlaying = isPlayingAudio
         isPlayingAudio = true
@@ -183,7 +293,7 @@ final class AudioEngine {
 
         player.scheduleBuffer(buffer) { [weak self] in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.playbackGeneration == gen else { return }
                 self.pendingBuffers = max(0, self.pendingBuffers - 1)
                 if self.pendingBuffers == 0 && self.isPlayingAudio {
                     self.isPlayingAudio = false
@@ -215,6 +325,7 @@ final class AudioEngine {
 
     private func stopPlaybackImmediate() {
         isFadingOut = false
+        playbackGeneration += 1
         let wasPlaying = isPlayingAudio
         player.stop()
         player.reset()
@@ -311,6 +422,10 @@ final class AudioEngine {
 
         var rms: Float = 0
         vDSP_rmsqv(samples, 1, &rms, vDSP_Length(samples.count))
+        if !loggedFirstFrame {
+            loggedFirstFrame = true
+            onDebugLog?(String(format: "Mic stream active: first frame %d samples, RMS=%.5f", samples.count, rms))
+        }
         let level = min(1, max(0, rms * 10.0))
         smoothedLevel = smoothedLevel * 0.55 + level * 0.45
 
@@ -357,21 +472,26 @@ final class AudioEngine {
             }
         } else {
             utteranceSamples.append(contentsOf: samples)
+            onSpeechFrame?(samples)
             if active {
                 silenceFrameCount = 0
             } else {
                 silenceFrameCount += samples.count
                 let endSamples = Int((Double(endOfTurnSilenceMs) / 1000.0) * sampleRate)
                 if silenceFrameCount >= endSamples {
-                    let captured = Self.normalizeQuietUtterance(utteranceSamples)
+                    let capturedCount = utteranceSamples.count
+                    let shouldEmit = capturedCount >= Int(sampleRate * 0.24)
+                    if emitWAVOnUtteranceEnd && shouldEmit {
+                        let captured = Self.normalizeQuietUtterance(utteranceSamples)
+                        let wav = Self.encodeWAV16kMono(samples: captured)
+                        onUtteranceCompleted?(wav)
+                    }
                     isInSpeech = false
                     activeFrameCount = 0
                     silenceFrameCount = 0
                     utteranceSamples.removeAll(keepingCapacity: true)
-                    // Drop tiny accidental clicks (< 240 ms)
-                    if captured.count >= Int(sampleRate * 0.24) {
-                        let wav = Self.encodeWAV16kMono(samples: captured)
-                        onUtteranceCompleted?(wav)
+                    if shouldEmit {
+                        onSpeechEnded?()
                     }
                 }
             }
@@ -384,8 +504,12 @@ final class AudioEngine {
         silenceFrameCount = 0
         utteranceSamples = preRoll
         utteranceSamples.append(contentsOf: extra)
+        let initial = utteranceSamples
         preRoll.removeAll(keepingCapacity: true)
         onSpeechStarted?()
+        if !initial.isEmpty {
+            onSpeechFrame?(initial)
+        }
     }
 
     private func appendPreRoll(_ samples: [Float]) {

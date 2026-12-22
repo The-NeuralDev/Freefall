@@ -2,6 +2,7 @@ import SwiftUI
 
 struct MainShellView: View {
     @Bindable var appState: AppState
+    @State private var resources = SystemResourceSnapshot.sample()
 
     var body: some View {
         HStack(spacing: 0) {
@@ -21,13 +22,38 @@ struct MainShellView: View {
                 switch appState.selectedSection {
                 case .conversation:
                     ConversationView(appState: appState)
-                case .models:
-                    ModelsVoiceView(appState: appState)
+                case .settings:
+                    SettingsView(appState: appState)
                 case .diagnostics:
                     DiagnosticsView(appState: appState)
                 }
             }
+            .overlay(alignment: .topTrailing) {
+                if appState.selectedSection == .settings && appState.hasMissingModels {
+                    modelsDropdownTrigger
+                        .padding(.top, 26)
+                        .padding(.trailing, 28)
+                        .transition(.opacity.combined(with: .scale(scale: 0.94)))
+                }
+            }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .task {
+            while !Task.isCancelled {
+                resources = SystemResourceSnapshot.sample()
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+            }
+        }
+        .sheet(isPresented: $appState.isSetupConsentPresented) {
+            SetupConsentSheet(
+                appState: appState,
+                onAllowAndProceed: {
+                    appState.confirmAndRunSetup()
+                },
+                onCancel: {
+                    appState.isSetupConsentPresented = false
+                }
+            )
         }
     }
 
@@ -35,28 +61,25 @@ struct MainShellView: View {
         VStack(alignment: .leading, spacing: 0) {
             // Brand header (clears hidden titlebar traffic lights)
             HStack(spacing: 10) {
-                AIOrbView(
-                    state: appState.orbState,
-                    displaySize: 22,
-                    presetBucket: .sm,
-                    dotSizeMultiplier: 1.3,
-                    audioLevel: appState.isSessionActive && !appState.isMuted ? appState.level : 0,
-                    settleAfterSeconds: nil
-                )
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("Freefall")
-                        .font(.system(size: 14, weight: .semibold, design: .rounded))
-                        .foregroundStyle(FreefallTheme.textPrimary)
-                    Text(sidecarStatusSummary)
-                        .font(.system(size: 11))
-                        .foregroundStyle(sidecarStatusColor)
-                        .lineLimit(1)
+                if !appState.isOrbVisible {
+                    AIOrbView(
+                        state: appState.orbState,
+                        displaySize: 22,
+                        presetBucket: .sm,
+                        dotSizeMultiplier: 1.3,
+                        audioLevel: appState.isSessionActive && !appState.isMuted ? appState.level : 0,
+                        settleAfterSeconds: nil
+                    )
+                } else {
+                    Circle()
+                        .fill(sidecarStatusColor)
+                        .frame(width: 8, height: 8)
+                        .padding(.horizontal, 7)
                 }
+                Text("Freefall")
+                    .font(.system(size: 15, weight: .semibold, design: .rounded))
+                    .foregroundStyle(FreefallTheme.textPrimary)
                 Spacer()
-                if appState.isEngineBusy {
-                    ProgressView()
-                        .controlSize(.mini)
-                }
             }
             .padding(.horizontal, 16)
             .padding(.top, 38)
@@ -89,6 +112,7 @@ struct MainShellView: View {
                         }
                         .padding(.horizontal, 12)
                         .padding(.vertical, 8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         .background(
                             RoundedRectangle(cornerRadius: 10, style: .continuous)
                                 .fill(isSelected ? FreefallTheme.surfaceElevated : .clear)
@@ -97,6 +121,7 @@ struct MainShellView: View {
                             RoundedRectangle(cornerRadius: 10, style: .continuous)
                                 .strokeBorder(isSelected ? FreefallTheme.border : .clear, lineWidth: 1)
                         )
+                        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     }
                     .buttonStyle(.plain)
                     .disabled(isLocked)
@@ -107,67 +132,125 @@ struct MainShellView: View {
 
             Spacer()
 
-            // Floating Orb toggle + Hardware footer
-            VStack(spacing: 8) {
-                Button {
-                    appState.toggleOrbVisibility()
-                } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: appState.isOrbVisible ? "circle.dotted" : "circle.dashed")
-                            .font(.system(size: 12))
-                        Text(appState.isOrbVisible ? "Floating Orb On" : "Floating Orb Off")
-                            .font(.system(size: 12, weight: .medium))
-                        Spacer()
-                        Text(appState.isOrbVisible ? "Hide" : "Show")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(FreefallTheme.textTertiary)
-                    }
-                    .foregroundStyle(FreefallTheme.textSecondary)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
-                    .background(
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .fill(FreefallTheme.surface)
-                    )
-                }
-                .buttonStyle(.plain)
-                .disabled(!appState.isSessionActive && !appState.isOrbVisible)
-                .opacity((!appState.isSessionActive && !appState.isOrbVisible) ? 0.5 : 1)
-
-                HStack {
-                    Text("\(appState.hardware.chipName) · \(appState.hardware.memoryGB) GB")
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundStyle(FreefallTheme.textTertiary)
-                        .lineLimit(1)
-                    Spacer()
-                }
-                .padding(.horizontal, 4)
-            }
-            .padding(.horizontal, 12)
-            .padding(.bottom, 14)
+            // System details card with live circular RAM & Space rings
+            systemDetailsFooter
+                .padding(.horizontal, 12)
+                .padding(.bottom, 16)
         }
     }
 
-    private var sidecarStatusSummary: String {
-        if appState.voice.sidecar.isSettingUp {
-            return "Setting up…"
+    private var systemDetailsFooter: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("\(appState.hardware.chipName) · \(appState.hardware.memoryGB) GB")
+                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                .foregroundStyle(FreefallTheme.textSecondary)
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            HStack(spacing: 10) {
+                circularGauge(
+                    title: "RAM",
+                    fraction: resources.ramFraction,
+                    detail: String(format: "%.1f/%.0fG", resources.ramUsedGB, resources.ramTotalGB)
+                )
+                circularGauge(
+                    title: "Space",
+                    fraction: resources.diskFraction,
+                    detail: resources.diskTotalGB > 0
+                        ? String(format: "%.0f/%.0fG", resources.diskUsedGB, resources.diskTotalGB)
+                        : "—"
+                )
+            }
         }
-        if appState.voice.sidecar.lastHealth?.loading == true {
-            return "Loading model…"
+        .padding(.horizontal, 10)
+        .padding(.vertical, 9)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(FreefallTheme.surface)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(FreefallTheme.border, lineWidth: 1)
+        )
+    }
+
+    private func circularGauge(title: String, fraction: Double, detail: String) -> some View {
+        let clamped = min(1, max(0, fraction))
+        let pct = Int((clamped * 100).rounded())
+        let tint = usageColor(for: clamped)
+
+        return HStack(spacing: 6) {
+            ZStack {
+                Circle()
+                    .stroke(Color.white.opacity(0.08), lineWidth: 3.5)
+                Circle()
+                    .trim(from: 0, to: clamped)
+                    .stroke(
+                        tint,
+                        style: StrokeStyle(lineWidth: 3.5, lineCap: .round)
+                    )
+                    .rotationEffect(.degrees(-90))
+                    .animation(.easeInOut(duration: 0.45), value: clamped)
+                Text("\(pct)")
+                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(FreefallTheme.textPrimary)
+            }
+            .frame(width: 32, height: 32)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(FreefallTheme.textSecondary)
+                Text(detail)
+                    .font(.system(size: 8.5, design: .monospaced))
+                    .foregroundStyle(FreefallTheme.textTertiary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+            }
         }
-        switch appState.voice.sidecar.connectionState {
-        case .ready:
-            return appState.voice.sidecar.lastHealth?.ready == true ? "Local MLX ready" : "Sidecar online"
-        case .starting:
-            return "Starting sidecar…"
-        case .loadingModels:
-            return "Loading models…"
-        case .setupRequired:
-            return "Setup needed"
-        case .error:
-            return "Sidecar error"
-        case .stopped:
-            return appState.isSessionActive ? "Mic active" : "Standby"
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .help("\(title): \(detail) (\(pct)% used)")
+    }
+
+    private func usageColor(for fraction: Double) -> Color {
+        if fraction >= 0.80 {
+            return FreefallTheme.critical
+        } else if fraction >= 0.60 {
+            return FreefallTheme.warning
+        } else {
+            return FreefallTheme.live
+        }
+    }
+
+    private var modelsDropdownTrigger: some View {
+        let sidecar = appState.voice.sidecar
+
+        return Button {
+            appState.isModelsPopoverPresented.toggle()
+        } label: {
+            HStack(spacing: 7) {
+                if sidecar.activeDownloadCount > 0 {
+                    ProgressView()
+                        .controlSize(.mini)
+                } else {
+                    Image(systemName: "icloud.and.arrow.down")
+                        .font(.system(size: 14.5, weight: .medium))
+                        .foregroundStyle(FreefallTheme.textPrimary)
+                }
+
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(FreefallTheme.textSecondary)
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 36)
+            .freefallGlass(in: Capsule(style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .help("Download missing models")
+        .accessibilityLabel("Download missing models")
+        .popover(isPresented: $appState.isModelsPopoverPresented, arrowEdge: .bottom) {
+            ModelsVoicePopoverView(appState: appState)
         }
     }
 

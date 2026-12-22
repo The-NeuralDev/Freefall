@@ -42,8 +42,44 @@ final class AppState {
         didSet { UserDefaults.standard.set(selectedLLMModel, forKey: Keys.llmModel) }
     }
 
+    var selectedSTTModel: String {
+        didSet { UserDefaults.standard.set(selectedSTTModel, forKey: Keys.sttModel) }
+    }
+
+    var selectedSTTLanguage: String {
+        didSet { UserDefaults.standard.set(selectedSTTLanguage, forKey: Keys.sttLanguage) }
+    }
+
+    var selectedSTTDelayMs: Int {
+        didSet { UserDefaults.standard.set(selectedSTTDelayMs, forKey: Keys.sttDelayMs) }
+    }
+
+    var selectedTTSModel: String {
+        didSet { UserDefaults.standard.set(selectedTTSModel, forKey: Keys.ttsModel) }
+    }
+
     var selectedVoiceID: String {
         didSet { UserDefaults.standard.set(selectedVoiceID, forKey: Keys.voiceID) }
+    }
+
+    var isNemotronSTTSelected: Bool {
+        selectedSTTModel == STTModelOption.nemotronStreamingID
+    }
+
+    var activeSTTOption: STTModelOption {
+        STTModelOption.option(for: selectedSTTModel)
+    }
+
+    var activeVoiceID: String {
+        KokoroVoiceOption.option(for: selectedVoiceID).id
+    }
+
+    var activeVoiceOption: KokoroVoiceOption {
+        KokoroVoiceOption.option(for: selectedVoiceID)
+    }
+
+    var activeTTSOption: TTSModelOption {
+        TTSModelOption.option(for: selectedTTSModel)
     }
 
     var speechSpeed: Double {
@@ -68,26 +104,57 @@ final class AppState {
         }
     }
 
+    var mcpToolsEnabled: Bool {
+        didSet { UserDefaults.standard.set(mcpToolsEnabled, forKey: Keys.mcpToolsEnabled) }
+    }
+
+    var neverShowFloatingOrb: Bool {
+        didSet {
+            UserDefaults.standard.set(neverShowFloatingOrb, forKey: Keys.neverShowFloatingOrb)
+            if neverShowFloatingOrb {
+                hideOrb()
+            } else if isSessionActive {
+                showOrb()
+            }
+        }
+    }
+
     // Live session state
     var micAuthorized = false
     var isSessionActive = false
     var isMuted = false
     var isOrbVisible = false
     var isLoadingMode = false
+    var isSetupConsentPresented = false
+    var isModelsPopoverPresented = false
+
+    var activeStackModelIDs: [String] {
+        [
+            selectedLLMModel,
+            selectedSTTModel,
+            selectedTTSModel
+        ]
+    }
+
+    var hasMissingModels: Bool {
+        activeStackModelIDs.contains { !voice.sidecar.inventoryItem(for: $0).downloaded }
+    }
 
     var isEngineBusy: Bool {
         voice.sidecar.isSettingUp || voice.sidecar.lastHealth?.loading == true || isLoadingMode
     }
 
     var isConversationLocked: Bool {
-        isEngineBusy
+        false
     }
 
     var orbState: OrbVisualState = .idle
     var pitch: Float = 0
     var level: Float = 0
     var statusMessage = ""
+    var partialTranscript = ""
     var messages: [ChatMessage] = []
+    var recentToolCalls: [ToolCallRecord] = []
     var metrics = LatencyMetrics()
 
     let hardware = HardwareSummary.detect()
@@ -97,17 +164,28 @@ final class AppState {
     private enum Keys {
         static let onboardingStep = "freefall.onboardingStep"
         static let llmModel = "freefall.llmModel"
+        static let sttModel = "freefall.sttModel"
+        static let sttLanguage = "freefall.sttLanguage"
+        static let sttDelayMs = "freefall.sttDelayMs"
+        static let ttsModel = "freefall.ttsModel"
         static let voiceID = "freefall.voiceID"
         static let speechSpeed = "freefall.speechSpeed"
-        static let systemPrompt = "freefall.systemPrompt"
+        static let systemPrompt = "freefall.systemPrompt.v3"
         static let vadThreshold = "freefall.vadThreshold.v2"
         static let endOfTurnSilenceMs = "freefall.endOfTurnSilenceMs"
+        static let mcpToolsEnabled = "freefall.mcpToolsEnabled"
+        static let neverShowFloatingOrb = "freefall.neverShowFloatingOrb"
     }
 
     static let defaultSystemPrompt =
-        "You are Freefall, a sharp, natural, unfiltered local voice companion on the user's Mac. " +
-        "Respond directly in concise spoken English (1 to 3 sentences unless asked for more). " +
-        "Use contractions and a calm conversational tone. Avoid markdown, bullet lists, and disclaimers."
+        "You are Freefall, a sharp, friendly everyday voice assistant who happens to run locally on the user's Mac. " +
+        "You can help with any topic—coding, learning, writing, ideas, everyday questions, and Mac tasks. " +
+        "Talk like a real person in 1 to 3 relaxed, natural sentences using contractions, giving the answer directly first. " +
+        "Never use robotic filler or disclaimers like 'I'm afraid', 'as a Mac voice companion', 'while I can't replace', " +
+        "'if you want to know', or 'check a dedicated source'. " +
+        "Never use markdown, bold text, colons, emojis, code blocks, or bulleted lists. " +
+        "If a spoken word seems slightly misheard by speech recognition, clarify casually or answer the likely meaning. " +
+        "Never guess or invent locations, timezones, live news, or facts not in tool results."
 
     private init() {
         let defaults = UserDefaults.standard
@@ -115,11 +193,26 @@ final class AppState {
         onboardingStep = defaults.string(forKey: Keys.onboardingStep)
             .flatMap(OnboardingStep.init(rawValue:)) ?? .welcome
 
-        selectedLLMModel = defaults.string(forKey: Keys.llmModel)
-            ?? LLMModelOption.defaults[0].id
+        let curatedLLM = LLMModelOption.defaults[0].id
+        selectedLLMModel = curatedLLM
+        defaults.set(curatedLLM, forKey: Keys.llmModel)
 
-        selectedVoiceID = defaults.string(forKey: Keys.voiceID)
-            ?? "af_heart"
+        let curatedSTT = STTModelOption.nemotronStreamingID
+        selectedSTTModel = curatedSTT
+        defaults.set(curatedSTT, forKey: Keys.sttModel)
+
+        selectedSTTLanguage = defaults.string(forKey: Keys.sttLanguage)
+            ?? "en-US"
+
+        let savedDelay = defaults.integer(forKey: Keys.sttDelayMs)
+        selectedSTTDelayMs = [80, 320, 560, 1120].contains(savedDelay) ? savedDelay : 320
+
+        let curatedTTS = TTSModelOption.kokoroID
+        selectedTTSModel = curatedTTS
+        defaults.set(curatedTTS, forKey: Keys.ttsModel)
+
+        let savedVoice = defaults.string(forKey: Keys.voiceID) ?? "af_heart"
+        selectedVoiceID = KokoroVoiceOption.defaults.contains(where: { $0.id == savedVoice }) ? savedVoice : "af_heart"
 
         let savedSpeed = defaults.double(forKey: Keys.speechSpeed)
         speechSpeed = savedSpeed > 0 ? savedSpeed : 1.05
@@ -132,6 +225,14 @@ final class AppState {
 
         let savedSilence = defaults.integer(forKey: Keys.endOfTurnSilenceMs)
         endOfTurnSilenceMs = savedSilence >= 250 ? savedSilence : 650
+
+        if defaults.object(forKey: Keys.mcpToolsEnabled) == nil {
+            mcpToolsEnabled = true
+        } else {
+            mcpToolsEnabled = defaults.bool(forKey: Keys.mcpToolsEnabled)
+        }
+
+        neverShowFloatingOrb = defaults.bool(forKey: Keys.neverShowFloatingOrb)
 
         voice.bind(to: self)
         refreshMicrophoneAuthorization()
@@ -159,6 +260,7 @@ final class AppState {
     }
 
     func showOrb() {
+        guard !neverShowFloatingOrb else { return }
         isOrbVisible = true
         orbPanel.show(appState: self)
     }
@@ -176,6 +278,18 @@ final class AppState {
         }
     }
 
+    func makeReady() {
+        guard !isEngineBusy else { return }
+        statusMessage = ""
+        Task {
+            if !voice.sidecar.isVenvInstalled {
+                requestSetupConfirmation()
+                return
+            }
+            await voice.ensureModelsLoaded()
+        }
+    }
+
     func startSession() {
         guard micAuthorized else {
             statusMessage = "Microphone access is required."
@@ -186,14 +300,17 @@ final class AppState {
         statusMessage = ""
         Task {
             if !voice.sidecar.isVenvInstalled {
-                selectedSection = .models
-                await setupEngineAndLoadModels()
-                guard voice.sidecar.lastHealth?.ready == true else { return }
+                requestSetupConfirmation()
+                return
             }
             if voice.sidecar.lastHealth?.ready != true {
-                selectedSection = .models
+                isLoadingMode = true
+                orbState = .thinking
                 await voice.ensureModelsLoaded()
-                guard voice.sidecar.lastHealth?.ready == true else { return }
+                guard voice.sidecar.lastHealth?.ready == true else {
+                    orbState = .error
+                    return
+                }
             }
             isSessionActive = true
             isMuted = false
@@ -251,11 +368,29 @@ final class AppState {
         statusMessage = "Copied setup command to clipboard."
     }
 
+    func requestSetupConfirmation() {
+        guard !voice.sidecar.isSettingUp else { return }
+        voice.sidecar.refreshLocalModelInventory()
+        isSetupConsentPresented = true
+    }
+
+    func confirmAndRunSetup() {
+        isSetupConsentPresented = false
+        isModelsPopoverPresented = true
+        Task {
+            await setupEngineAndLoadModels()
+        }
+    }
+
     func setupEngineAndLoadModels() async {
         if isSessionActive { stopSession() }
         statusMessage = ""
+        isModelsPopoverPresented = true
+        let stackIDs = activeStackModelIDs
         await voice.sidecar.runOneClickSetup { [weak self] in
             guard let self else { return }
+            let allDownloaded = await self.voice.sidecar.downloadModelsAndWait(stackIDs)
+            guard allDownloaded else { return }
             await self.voice.ensureModelsLoaded()
         }
     }

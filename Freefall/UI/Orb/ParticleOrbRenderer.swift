@@ -991,6 +991,48 @@ enum AIOrbEngine {
         return finalizeFrame(dots, rMin: o.rMin ?? 0.25)
     }
 
+    // MARK: 4-Color Freefall Orb Palette (#26648E -> #4F8FC0 -> #53D2DC -> #FFE3B3)
+    static let freefallPalette: [(r: Double, g: Double, b: Double)] = [
+        (38.0 / 255.0, 100.0 / 255.0, 142.0 / 255.0),  // #26648E
+        (79.0 / 255.0, 143.0 / 255.0, 192.0 / 255.0),  // #4F8FC0
+        (83.0 / 255.0, 210.0 / 255.0, 220.0 / 255.0),  // #53D2DC
+        (255.0 / 255.0, 227.0 / 255.0, 179.0 / 255.0), // #FFE3B3
+    ]
+
+    static func paletteColor(
+        x: Double,
+        y: Double,
+        size: Double,
+        time: Double,
+        white: Double,
+        alpha: Double,
+        softness: Double = 1.0
+    ) -> GraphicsContext.Shading {
+        let w = min(1.0, max(0.0, white))
+        let brightness = 1.0 - w
+        let cx = size * 0.5
+        let cy = size * 0.5
+        let angle = atan2(y - cy, x - cx)
+        let swirl = 0.5 + 0.5 * sin(angle * 1.15 - time * 0.35 + (brightness - 0.5) * 1.2)
+        let u = min(1.0, max(0.0, swirl * 0.62 + brightness * 0.38))
+
+        let p = freefallPalette
+        let rgb: (r: Double, g: Double, b: Double)
+        if u < 0.33 {
+            let k = u / 0.33
+            rgb = (lerp(p[0].r, p[1].r, k), lerp(p[0].g, p[1].g, k), lerp(p[0].b, p[1].b, k))
+        } else if u < 0.67 {
+            let k = (u - 0.33) / 0.34
+            rgb = (lerp(p[1].r, p[2].r, k), lerp(p[1].g, p[2].g, k), lerp(p[1].b, p[2].b, k))
+        } else {
+            let k = (u - 0.67) / 0.33
+            rgb = (lerp(p[2].r, p[3].r, k), lerp(p[2].g, p[3].g, k), lerp(p[2].b, p[3].b, k))
+        }
+
+        let finalAlpha = min(1.0, max(0.0, alpha * (0.48 + 0.52 * brightness) * softness))
+        return .color(Color(.sRGB, red: rgb.r, green: rgb.g, blue: rgb.b, opacity: finalAlpha))
+    }
+
     // MARK: Ink color helper (`eb` in bundle)
     static func inkColor(white: Double, alpha: Double, isDark: Bool, tint: (r: Double, g: Double, b: Double)?) -> GraphicsContext.Shading {
         let w = min(1, max(0, white))

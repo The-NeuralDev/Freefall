@@ -36,16 +36,27 @@ struct MenuBarView: View {
                     if appState.onboardingStep != .ready {
                         appState.onboardingStep = appState.micAuthorized ? .ready : .permissions
                     }
-                    appState.toggleSession()
+                    if !appState.voice.sidecar.isVenvInstalled {
+                        NSApp.activate(ignoringOtherApps: true)
+                        openWindow(id: "main")
+                        appState.requestSetupConfirmation()
+                    } else if appState.hasMissingModels && !appState.isSessionActive {
+                        NSApp.activate(ignoringOtherApps: true)
+                        openWindow(id: "main")
+                        appState.makeReady()
+                    } else {
+                        appState.toggleSession()
+                    }
                 } label: {
                     Label(
-                        appState.isEngineBusy ? "Loading model…"
+                        appState.isEngineBusy ? "Preparing…"
                             : appState.isSessionActive ? "Stop Session"
                             : !appState.voice.sidecar.isVenvInstalled ? "Set Up & Start"
-                            : "Start Live Voice",
+                            : appState.hasMissingModels ? "Make Freefall Ready"
+                            : "Start Live Conversation",
                         systemImage: appState.isEngineBusy ? "hourglass"
                             : appState.isSessionActive ? "stop.circle.fill"
-                            : !appState.voice.sidecar.isVenvInstalled ? "arrow.down.circle.fill"
+                            : (!appState.voice.sidecar.isVenvInstalled || appState.hasMissingModels) ? "arrow.down.circle.fill"
                             : "mic.circle.fill"
                     )
                     .frame(maxWidth: .infinity, alignment: .leading)

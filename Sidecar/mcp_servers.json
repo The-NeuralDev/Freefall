@@ -1,0 +1,22 @@
+{
+  "servers": {
+    "freefall-essentials": {
+      "command": "__PYTHON__",
+      "args": [
+        "mcp_builtins.py"
+      ],
+      "enabled": true,
+      "builtin": true,
+      "description": "Offline daily essentials (date/time, math, units, timers, clipboard, Mac system info)."
+    },
+    "freefall-web-search": {
+      "command": "__PYTHON__",
+      "args": [
+        "mcp_web_search.py"
+      ],
+      "enabled": true,
+      "builtin": true,
+      "description": "Live web search, today's news headlines, and public webpage reading (no API keys required)."
+    }
+  }
+}

@@ -10,7 +10,7 @@ final class OrbPanelController {
         if panel == nil {
             let root = OrbChromeView(appState: appState)
             let host = NSHostingView(rootView: root)
-            host.frame = NSRect(x: 0, y: 0, width: 104, height: 104)
+            host.frame = NSRect(x: 0, y: 0, width: 124, height: 124)
             host.wantsLayer = true
             host.layer?.backgroundColor = NSColor.clear.cgColor
             host.layer?.isOpaque = false

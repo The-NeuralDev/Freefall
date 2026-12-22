@@ -2,7 +2,7 @@ import Foundation
 
 enum AppSection: String, CaseIterable, Identifiable {
     case conversation
-    case models
+    case settings
     case diagnostics
 
     var id: String { rawValue }
@@ -10,7 +10,7 @@ enum AppSection: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .conversation: "Conversation"
-        case .models: "Models & Voice"
+        case .settings: "Settings"
         case .diagnostics: "Diagnostics"
         }
     }
@@ -18,48 +18,198 @@ enum AppSection: String, CaseIterable, Identifiable {
     var systemImage: String {
         switch self {
         case .conversation: "waveform"
-        case .models: "cpu"
+        case .settings: "gearshape"
         case .diagnostics: "gauge.with.dots.needle.67percent"
         }
+    }
+}
+
+struct STTModelOption: Identifiable, Hashable, Sendable {
+    let id: String
+    let label: String
+    let shortLabel: String
+    let detail: String
+    let chips: [String]
+    let sizeLabel: String
+    let isStreaming: Bool
+
+    static let nemotronStreamingID = "mlx-community/nemotron-3.5-asr-streaming-0.6b-8bit"
+    static let parakeetID = "mlx-community/parakeet-tdt-0.6b-v3"
+
+    static let defaults: [STTModelOption] = [
+        STTModelOption(
+            id: nemotronStreamingID,
+            label: "Nemotron 3.5 Streaming",
+            shortLabel: "Nemotron",
+            detail: "Cache-aware real-time speech recognition",
+            chips: ["0.6B", "8-bit", "Real-time", "40 Locales", "Punctuated"],
+            sizeLabel: "~721 MB",
+            isStreaming: true
+        )
+    ]
+
+    static func option(for id: String) -> STTModelOption {
+        defaults.first(where: { $0.id == id }) ?? defaults[0]
+    }
+}
+
+struct STTLanguageOption: Identifiable, Hashable, Sendable {
+    let id: String
+    let label: String
+
+    static let defaults: [STTLanguageOption] = [
+        STTLanguageOption(id: "en-US", label: "English (US)"),
+        STTLanguageOption(id: "en-GB", label: "English (UK)"),
+        STTLanguageOption(id: "hi-IN", label: "Hindi (hi-IN)"),
+        STTLanguageOption(id: "auto", label: "Auto (Code-Switch)")
+    ]
+}
+
+struct STTDelayOption: Identifiable, Hashable, Sendable {
+    let ms: Int
+    let label: String
+    var id: Int { ms }
+
+    static let defaults: [STTDelayOption] = [
+        STTDelayOption(ms: 80, label: "80 ms · Fastest"),
+        STTDelayOption(ms: 320, label: "320 ms · Balanced"),
+        STTDelayOption(ms: 560, label: "560 ms · Accurate"),
+        STTDelayOption(ms: 1120, label: "1120 ms · Max Quality")
+    ]
+}
+
+struct TTSModelOption: Identifiable, Hashable, Sendable {
+    let id: String
+    let label: String
+    let shortLabel: String
+    let detail: String
+    let chips: [String]
+    let sizeLabel: String
+
+    static let kokoroID = "mlx-community/Kokoro-82M-bf16"
+
+    static let defaults: [TTSModelOption] = [
+        TTSModelOption(
+            id: kokoroID,
+            label: "Kokoro 82M",
+            shortLabel: "Kokoro",
+            detail: "Ultra-light natural voice synthesis",
+            chips: ["82M", "bf16", "24 kHz", "Fast", "Presets"],
+            sizeLabel: "~371 MB"
+        )
+    ]
+
+    static func option(for id: String) -> TTSModelOption {
+        defaults.first(where: { $0.id == id }) ?? defaults[0]
     }
 }
 
 struct KokoroVoiceOption: Identifiable, Hashable, Codable, Sendable {
     let id: String
     let label: String
+    let shortLabel: String
     let lang: String
 
     static let defaults: [KokoroVoiceOption] = [
-        KokoroVoiceOption(id: "af_heart", label: "Heart · US Female", lang: "a"),
-        KokoroVoiceOption(id: "af_bella", label: "Bella · US Female", lang: "a"),
-        KokoroVoiceOption(id: "af_nova", label: "Nova · US Female", lang: "a"),
-        KokoroVoiceOption(id: "am_michael", label: "Michael · US Male", lang: "a"),
-        KokoroVoiceOption(id: "am_adam", label: "Adam · US Male", lang: "a"),
-        KokoroVoiceOption(id: "bf_emma", label: "Emma · UK Female", lang: "b"),
-        KokoroVoiceOption(id: "bm_george", label: "George · UK Male", lang: "b")
+        KokoroVoiceOption(id: "af_heart", label: "Heart · US Female", shortLabel: "Heart", lang: "a"),
+        KokoroVoiceOption(id: "af_bella", label: "Bella · US Female", shortLabel: "Bella", lang: "a"),
+        KokoroVoiceOption(id: "af_nova", label: "Nova · US Female", shortLabel: "Nova", lang: "a"),
+        KokoroVoiceOption(id: "am_michael", label: "Michael · US Male", shortLabel: "Michael", lang: "a"),
+        KokoroVoiceOption(id: "am_adam", label: "Adam · US Male", shortLabel: "Adam", lang: "a"),
+        KokoroVoiceOption(id: "bf_emma", label: "Emma · UK Female", shortLabel: "Emma", lang: "b"),
+        KokoroVoiceOption(id: "bm_george", label: "George · UK Male", shortLabel: "George", lang: "b")
     ]
+
+    static func option(for id: String) -> KokoroVoiceOption {
+        defaults.first(where: { $0.id == id }) ?? defaults[0]
+    }
 }
 
 struct LLMModelOption: Identifiable, Hashable, Sendable {
     let id: String
     let label: String
     let detail: String
+    let chips: [String]
     let sizeLabel: String
+
+    static let gemma4E4BID = "mlx-community/gemma-4-e4b-it-4bit"
 
     static let defaults: [LLMModelOption] = [
         LLMModelOption(
-            id: "lukey03/Qwen3.5-9B-abliterated-MLX-4bit",
-            label: "Qwen3.5 9B Abliterated",
-            detail: "Uncensored · Sharpest reasoning on 16 GB M4",
-            sizeLabel: "~5.5 GB"
-        ),
-        LLMModelOption(
-            id: "mlx-community/Qwen3-8B-abliterated-v2-mxfp4",
-            label: "Qwen3 8B Abliterated v2",
-            detail: "Uncensored · Faster decode, lower RAM",
+            id: gemma4E4BID,
+            label: "Gemma 4 E4B",
+            detail: "Multimodal-ready local model with thinking and MCP tool calling",
+            chips: ["E4B", "4-bit", "Thinking", "Tools", "Vision-Ready"],
             sizeLabel: "~4.8 GB"
         )
     ]
+}
+
+struct ToolCallRecord: Identifiable, Equatable, Sendable {
+    let id: String
+    let name: String
+    let server: String
+    var argumentsSummary: String
+    var resultSummary: String
+    var isError: Bool
+    var durationMs: Double?
+    let timestamp: Date
+
+    init(
+        id: String,
+        name: String,
+        server: String,
+        argumentsSummary: String = "",
+        resultSummary: String = "",
+        isError: Bool = false,
+        durationMs: Double? = nil,
+        timestamp: Date = Date()
+    ) {
+        self.id = id
+        self.name = name
+        self.server = server
+        self.argumentsSummary = argumentsSummary
+        self.resultSummary = resultSummary
+        self.isError = isError
+        self.durationMs = durationMs
+        self.timestamp = timestamp
+    }
+}
+
+struct MCPServerStatus: Identifiable, Decodable, Equatable, Sendable {
+    let name: String
+    let enabled: Bool
+    let builtin: Bool
+    let connected: Bool
+    let description: String
+    let toolCount: Int
+    let error: String
+
+    var id: String { name }
+
+    enum CodingKeys: String, CodingKey {
+        case name, enabled, builtin, connected, description, error
+        case toolCount = "tool_count"
+    }
+}
+
+struct MCPToolInfo: Identifiable, Decodable, Equatable, Sendable {
+    let name: String
+    let server: String
+    let description: String
+
+    var id: String { "\(server)::\(name)" }
+}
+
+struct MCPStatusResponse: Decodable, Equatable, Sendable {
+    let configPath: String
+    let servers: [MCPServerStatus]
+    let tools: [MCPToolInfo]
+
+    enum CodingKeys: String, CodingKey {
+        case configPath = "config_path"
+        case servers, tools
+    }
 }
 
 struct ChatMessage: Identifiable, Equatable, Sendable {
@@ -74,19 +224,22 @@ struct ChatMessage: Identifiable, Equatable, Sendable {
     var text: String
     let timestamp: Date
     var firstAudioMs: Double?
+    var toolCalls: [ToolCallRecord]
 
     init(
         id: UUID = UUID(),
         role: Role,
         text: String,
         timestamp: Date = Date(),
-        firstAudioMs: Double? = nil
+        firstAudioMs: Double? = nil,
+        toolCalls: [ToolCallRecord] = []
     ) {
         self.id = id
         self.role = role
         self.text = text
         self.timestamp = timestamp
         self.firstAudioMs = firstAudioMs
+        self.toolCalls = toolCalls
     }
 }
 
@@ -236,6 +389,7 @@ enum SidecarConnectionState: Equatable, Sendable {
 }
 
 struct HardwareSummary: Sendable {
+    let systemName: String
     let chipName: String
     let memoryGB: Int
     let isAppleSilicon: Bool
@@ -247,6 +401,11 @@ struct HardwareSummary: Sendable {
         sysctlbyname("machdep.cpu.brand_string", &brand, &size, nil, 0)
         let chip = String(cString: brand).trimmingCharacters(in: .whitespacesAndNewlines)
 
+        let rawHost = ProcessInfo.processInfo.hostName
+            .replacingOccurrences(of: ".local", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayName = rawHost.isEmpty ? "Mac" : rawHost
+
         let bytes = ProcessInfo.processInfo.physicalMemory
         let gb = Int(round(Double(bytes) / 1_073_741_824.0))
 
@@ -256,6 +415,85 @@ struct HardwareSummary: Sendable {
         let arm = false
         #endif
 
-        return HardwareSummary(chipName: chip.isEmpty ? "Apple Silicon" : chip, memoryGB: gb, isAppleSilicon: arm)
+        return HardwareSummary(
+            systemName: displayName,
+            chipName: chip.isEmpty ? "Apple Silicon" : chip,
+            memoryGB: gb,
+            isAppleSilicon: arm
+        )
+    }
+}
+
+struct SystemResourceSnapshot: Sendable, Equatable {
+    let ramUsedGB: Double
+    let ramTotalGB: Double
+    let diskUsedGB: Double
+    let diskTotalGB: Double
+
+    var ramFraction: Double {
+        guard ramTotalGB > 0 else { return 0 }
+        return min(1, max(0, ramUsedGB / ramTotalGB))
+    }
+
+    var diskFraction: Double {
+        guard diskTotalGB > 0 else { return 0 }
+        return min(1, max(0, diskUsedGB / diskTotalGB))
+    }
+
+    var diskFreeGB: Double {
+        max(0, diskTotalGB - diskUsedGB)
+    }
+
+    static let empty = SystemResourceSnapshot(
+        ramUsedGB: 0,
+        ramTotalGB: Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824.0,
+        diskUsedGB: 0,
+        diskTotalGB: 0
+    )
+
+    static func sample() -> SystemResourceSnapshot {
+        let totalRAMBytes = Double(ProcessInfo.processInfo.physicalMemory)
+        let ramTotalGB = totalRAMBytes / 1_073_741_824.0
+        var ramUsedBytes: Double = 0
+
+        var pageSize: vm_size_t = 0
+        host_page_size(mach_host_self(), &pageSize)
+
+        var vmStats = vm_statistics64()
+        var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64>.size / MemoryLayout<integer_t>.size)
+        let kerr = withUnsafeMutablePointer(to: &vmStats) { ptr in
+            ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { intPtr in
+                host_statistics64(mach_host_self(), HOST_VM_INFO64, intPtr, &count)
+            }
+        }
+        if kerr == KERN_SUCCESS {
+            let ps = Double(pageSize)
+            let freePages = Double(vmStats.free_count)
+            let externalPages = Double(vmStats.external_page_count)
+            let availableBytes = (freePages + externalPages) * ps
+            ramUsedBytes = min(totalRAMBytes, max(0, totalRAMBytes - availableBytes))
+        }
+
+        let rootURL = URL(fileURLWithPath: "/")
+        let values = try? rootURL.resourceValues(forKeys: [
+            .volumeTotalCapacityKey,
+            .volumeAvailableCapacityForImportantUsageKey,
+            .volumeAvailableCapacityKey
+        ])
+        let totalDiskBytes = Double(values?.volumeTotalCapacity ?? 0)
+        let availableDiskBytes: Double
+        if let important = values?.volumeAvailableCapacityForImportantUsage, important > 0 {
+            availableDiskBytes = Double(important)
+        } else {
+            availableDiskBytes = Double(values?.volumeAvailableCapacity ?? 0)
+        }
+        let usedDiskBytes = max(0, totalDiskBytes - availableDiskBytes)
+
+        return SystemResourceSnapshot(
+            ramUsedGB: ramUsedBytes / 1_073_741_824.0,
+            ramTotalGB: ramTotalGB,
+            diskUsedGB: usedDiskBytes / 1_000_000_000.0,
+            diskTotalGB: totalDiskBytes / 1_000_000_000.0
+        )
     }
 }

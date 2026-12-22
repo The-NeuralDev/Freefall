@@ -1,7 +1,7 @@
 import Foundation
 
 /// Coordinates full-duplex AudioEngine (AEC + VAD + barge-in) with the local MLX Sidecar
-/// using the Smart Uncensored stack (Parakeet STT → Qwen Abliterated LLM → Kokoro TTS).
+/// using the curated local stack (Nemotron 3.5 Streaming STT → Gemma 4 E4B LLM → Kokoro-82M-bf16 TTS).
 @MainActor
 final class VoiceController {
     private weak var appState: AppState?
@@ -11,6 +11,21 @@ final class VoiceController {
     private var activeTurnTask: Task<Void, Never>?
     private var activeRequestID: String?
     private var isGenerating = false
+
+    // Live Nemotron streaming STT state
+    private var streamID: String?
+    private var streamPendingSamples: [Float] = []
+    private var streamQueue: [[Float]] = []
+    private var streamFinishing = false
+    private var streamHasQueuedFirst = false
+    private var streamWorkerTask: Task<Void, Never>?
+    private var streamSignal: AsyncStream<Void>.Continuation?
+
+    private var isLiveSTTActive: Bool {
+        guard let appState else { return false }
+        return appState.isNemotronSTTSelected
+            && sidecar.lastHealth?.sttModel == STTModelOption.nemotronStreamingID
+    }
 
     func bind(to appState: AppState) {
         self.appState = appState
@@ -31,10 +46,25 @@ final class VoiceController {
             if !self.isGenerating && !self.audioEngine.isPlayingAudio {
                 appState.orbState = .listening
             }
+            let useLive = self.isLiveSTTActive
+            self.audioEngine.emitWAVOnUtteranceEnd = !useLive
+            if useLive {
+                self.beginLiveSTTStream()
+            }
+        }
+
+        audioEngine.onSpeechFrame = { [weak self] samples in
+            guard let self, self.streamID != nil, !self.streamFinishing else { return }
+            self.enqueueLiveSTTSamples(samples)
+        }
+
+        audioEngine.onSpeechEnded = { [weak self] in
+            guard let self, self.streamID != nil else { return }
+            self.finishLiveSTTStream()
         }
 
         audioEngine.onUtteranceCompleted = { [weak self] wavData in
-            guard let self else { return }
+            guard let self, !self.isLiveSTTActive else { return }
             self.sidecar.appendLog("VAD: utterance captured (\(wavData.count / 1024) KB WAV)")
             self.handleUserAudio(wavData)
         }
@@ -76,6 +106,7 @@ final class VoiceController {
         audioEngine.vadThreshold = appState.vadThreshold
         audioEngine.endOfTurnSilenceMs = appState.endOfTurnSilenceMs
         audioEngine.isMuted = appState.isMuted
+        audioEngine.emitWAVOnUtteranceEnd = !isLiveSTTActive
 
         do {
             try audioEngine.start()
@@ -95,6 +126,7 @@ final class VoiceController {
         audioEngine.stop()
         appState?.level = 0
         appState?.pitch = 0
+        appState?.partialTranscript = ""
         appState?.orbState = .idle
     }
 
@@ -114,17 +146,37 @@ final class VoiceController {
         appState.isLoadingMode = true
         defer { appState.isLoadingMode = false }
 
-        if appState.selectedSection == .conversation {
-            appState.selectedSection = .models
-        }
         if sidecar.baseURL == nil {
             await sidecar.start()
         }
 
-        let payload: [String: String] = [
+        await sidecar.refreshModelInventory()
+        let missing = appState.activeStackModelIDs.filter { !sidecar.inventoryItem(for: $0).downloaded }
+        if !missing.isEmpty {
+            appState.statusMessage = ""
+            appState.orbState = .thinking
+            sidecar.appendLog("Auto-downloading \(missing.count) missing model(s) before loading…")
+            let ok = await sidecar.downloadModelsAndWait(missing)
+            guard ok else {
+                let firstErr = missing.compactMap { id -> String? in
+                    let err = sidecar.inventoryItem(for: id).error
+                    return err.isEmpty ? nil : err
+                }.first ?? "Failed to download required model(s)."
+                appState.statusMessage = firstErr
+                appState.orbState = .error
+                return
+            }
+        }
+
+        let payload: [String: Any] = [
             "llm_model": appState.selectedLLMModel,
-            "tts_model": "mlx-community/Kokoro-82M-bf16",
-            "stt_model": "mlx-community/parakeet-tdt-0.6b-v3"
+            "tts_model": appState.selectedTTSModel,
+            "stt_model": appState.selectedSTTModel,
+            "system_prompt": appState.systemPrompt,
+            "voice": appState.activeVoiceID,
+            "enable_tools": appState.mcpToolsEnabled,
+            "stt_language": appState.selectedSTTLanguage,
+            "stt_delay_ms": appState.selectedSTTDelayMs
         ]
 
         guard let body = try? JSONSerialization.data(withJSONObject: payload),
@@ -132,8 +184,18 @@ final class VoiceController {
             return
         }
 
-        appState.statusMessage = "Loading Smart Uncensored stack…"
-        appState.orbState = .idle
+        appState.statusMessage = ""
+        appState.orbState = .thinking
+
+        // Poll /v1/health so the inline loading animation reflects each load & warmup stage live.
+        let pollTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 450_000_000)
+                guard let self, !Task.isCancelled else { break }
+                _ = await self.sidecar.refreshHealth()
+            }
+        }
+        defer { pollTask.cancel() }
 
         do {
             let (data, resp) = try await URLSession.shared.data(for: req)
@@ -143,10 +205,16 @@ final class VoiceController {
                 appState.orbState = .idle
                 sidecar.appendLog("Smart Uncensored stack loaded and ready.")
             } else {
-                let errText = String(data: data, encoding: .utf8) ?? "Model load failed"
+                let errText: String
+                if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let msg = obj["error"] as? String, !msg.isEmpty {
+                    errText = msg
+                } else {
+                    errText = String(data: data, encoding: .utf8) ?? "Model load failed"
+                }
                 appState.statusMessage = errText
                 appState.orbState = .error
-                sidecar.appendLog("ERROR loading Smart Uncensored stack: \(errText)")
+                sidecar.appendLog("ERROR loading stack: \(errText)")
             }
         } catch {
             appState.statusMessage = error.localizedDescription
@@ -179,6 +247,7 @@ final class VoiceController {
     }
 
     func cancelActiveTurn() {
+        cancelLiveSTTStream()
         let reqID = activeRequestID
         activeRequestID = nil
         activeTurnTask?.cancel()
@@ -189,6 +258,193 @@ final class VoiceController {
         if let reqID, let req = sidecar.authorizedRequest(path: "/v1/cancel/\(reqID)", method: "POST", timeout: 3) {
             Task { _ = try? await URLSession.shared.data(for: req) }
         }
+    }
+
+    // MARK: - Live Nemotron Streaming STT
+
+    private func beginLiveSTTStream() {
+        cancelLiveSTTStream()
+        guard let appState else { return }
+        let sid = UUID().uuidString
+        streamID = sid
+        streamPendingSamples.removeAll(keepingCapacity: true)
+        streamQueue.removeAll(keepingCapacity: true)
+        streamFinishing = false
+        streamHasQueuedFirst = false
+        appState.partialTranscript = ""
+
+        let language = appState.selectedSTTLanguage
+        let delayMs = appState.selectedSTTDelayMs
+
+        var signalContinuation: AsyncStream<Void>.Continuation?
+        let signals = AsyncStream<Void> { cont in
+            signalContinuation = cont
+        }
+        streamSignal = signalContinuation
+
+        streamWorkerTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let startBody = try? JSONSerialization.data(withJSONObject: [
+                "request_id": sid,
+                "language": language,
+                "delay_ms": delayMs
+            ])
+            guard let startBody,
+                  let startReq = self.sidecar.authorizedRequest(path: "/v1/stt/stream/start", method: "POST", body: startBody, timeout: 10) else {
+                self.streamID = nil
+                return
+            }
+
+            do {
+                let (data, resp) = try await URLSession.shared.data(for: startReq)
+                guard !Task.isCancelled, self.streamID == sid else { return }
+                guard let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      (obj["streaming"] as? Bool) == true else {
+                    self.sidecar.appendLog("Streaming STT unavailable; falling back.")
+                    self.streamID = nil
+                    return
+                }
+            } catch {
+                if !Task.isCancelled {
+                    self.sidecar.appendLog("STT stream start failed: \(error.localizedDescription)")
+                }
+                if self.streamID == sid { self.streamID = nil }
+                return
+            }
+
+            let drain: () async -> Void = { @MainActor [weak self] in
+                guard let self else { return }
+                while !self.streamQueue.isEmpty {
+                    guard !Task.isCancelled, self.streamID == sid else { return }
+                    let chunk = self.streamQueue.removeFirst()
+                    await self.sendStreamChunk(sid: sid, samples: chunk)
+                }
+            }
+
+            await drain()
+            for await _ in signals {
+                guard !Task.isCancelled, self.streamID == sid else { return }
+                await drain()
+                if self.streamFinishing && self.streamQueue.isEmpty {
+                    break
+                }
+            }
+
+            guard !Task.isCancelled, self.streamID == sid, self.streamFinishing else { return }
+            await self.completeLiveSTTStream(sid: sid)
+        }
+    }
+
+    private func enqueueLiveSTTSamples(_ samples: [Float]) {
+        guard !samples.isEmpty else { return }
+        streamPendingSamples.append(contentsOf: samples)
+        // Send initial pre-roll quickly; batch subsequent frames to ~240 ms (3840 samples @ 16 kHz)
+        let threshold = streamHasQueuedFirst ? 3840 : 1280
+        if streamPendingSamples.count >= threshold {
+            streamHasQueuedFirst = true
+            streamQueue.append(streamPendingSamples)
+            streamPendingSamples.removeAll(keepingCapacity: true)
+            streamSignal?.yield(())
+        }
+    }
+
+    private func finishLiveSTTStream() {
+        guard streamID != nil, !streamFinishing else { return }
+        if !streamPendingSamples.isEmpty {
+            streamQueue.append(streamPendingSamples)
+            streamPendingSamples.removeAll(keepingCapacity: true)
+        }
+        streamFinishing = true
+        streamSignal?.yield(())
+        streamSignal?.finish()
+    }
+
+    private func sendStreamChunk(sid: String, samples: [Float]) async {
+        let pcmB64 = Self.encodePCM16Base64(samples)
+        guard !pcmB64.isEmpty else { return }
+        let payload: [String: Any] = [
+            "request_id": sid,
+            "pcm_b64": pcmB64,
+            "sample_rate": 16_000,
+            "format": "int16"
+        ]
+        guard let body = try? JSONSerialization.data(withJSONObject: payload),
+              let req = sidecar.authorizedRequest(path: "/v1/stt/stream/chunk", method: "POST", body: body, timeout: 15) else {
+            return
+        }
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard !Task.isCancelled, streamID == sid,
+                  let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let text = obj["text"] as? String else { return }
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                appState?.partialTranscript = trimmed
+            }
+        } catch {
+            // Transient chunk error ignored; finish will still flush buffered frames.
+        }
+    }
+
+    private func completeLiveSTTStream(sid: String) async {
+        let payload: [String: Any] = ["request_id": sid]
+        var finalText = appState?.partialTranscript ?? ""
+        var flushMs: Double = 0
+        if let body = try? JSONSerialization.data(withJSONObject: payload),
+           let req = sidecar.authorizedRequest(path: "/v1/stt/stream/finish", method: "POST", body: body, timeout: 20) {
+            if let (data, resp) = try? await URLSession.shared.data(for: req),
+               let http = resp as? HTTPURLResponse, http.statusCode == 200,
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                if let text = obj["text"] as? String {
+                    finalText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                flushMs = obj["stt_ms"] as? Double ?? 0
+            }
+        }
+
+        guard streamID == sid else { return }
+        streamID = nil
+        streamFinishing = false
+        streamWorkerTask = nil
+        streamSignal = nil
+        appState?.partialTranscript = ""
+
+        guard !finalText.isEmpty, let appState, appState.isSessionActive, !appState.isMuted else { return }
+        cancelActiveTurn()
+        sidecar.appendLog("Nemotron stream finalized (\(Int(round(flushMs))) ms flush): \(finalText)")
+        appState.messages.append(ChatMessage(role: .user, text: finalText))
+        appState.metrics.sttMs = flushMs
+        startTurn(audioB64: nil, text: finalText, isVoice: true, precomputedSttMs: flushMs)
+    }
+
+    private func cancelLiveSTTStream() {
+        let sid = streamID
+        streamID = nil
+        streamFinishing = false
+        streamHasQueuedFirst = false
+        streamPendingSamples.removeAll(keepingCapacity: true)
+        streamQueue.removeAll(keepingCapacity: true)
+        streamSignal?.finish()
+        streamSignal = nil
+        streamWorkerTask?.cancel()
+        streamWorkerTask = nil
+        appState?.partialTranscript = ""
+
+        if let sid, let req = sidecar.authorizedRequest(path: "/v1/stt/stream/cancel/\(sid)", method: "POST", timeout: 3) {
+            Task { _ = try? await URLSession.shared.data(for: req) }
+        }
+    }
+
+    private nonisolated static func encodePCM16Base64(_ samples: [Float]) -> String {
+        guard !samples.isEmpty else { return "" }
+        var pcm = [Int16](repeating: 0, count: samples.count)
+        for i in 0..<samples.count {
+            let clamped = max(-1.0, min(1.0, samples[i]))
+            pcm[i] = Int16(clamped * 32767.0).littleEndian
+        }
+        return pcm.withUnsafeBytes { Data($0).base64EncodedString() }
     }
 
     private func handleUserAudio(_ wavData: Data) {
@@ -202,7 +458,7 @@ final class VoiceController {
         startTurn(audioB64: b64, text: nil, isVoice: true)
     }
 
-    private func startTurn(audioB64: String?, text: String?, isVoice: Bool) {
+    private func startTurn(audioB64: String?, text: String?, isVoice: Bool, precomputedSttMs: Double = 0) {
         guard let appState else { return }
         let requestID = UUID().uuidString
         activeRequestID = requestID
@@ -212,18 +468,19 @@ final class VoiceController {
 
         let assistantMsgID = UUID()
         var insertedAssistant = false
-        var insertedUserFromVoice = !isVoice
+        var insertedUserFromVoice = !isVoice || (audioB64 == nil && text != nil)
         var firstAudioLatency: Double?
+        var turnToolCalls: [ToolCallRecord] = []
 
         activeTurnTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
-                self.isGenerating = false
                 if self.activeRequestID == requestID {
+                    self.isGenerating = false
                     self.activeRequestID = nil
-                }
-                if !self.audioEngine.isPlayingAudio && self.appState?.isSessionActive == true && self.appState?.isMuted == false {
-                    self.appState?.orbState = .listening
+                    if !self.audioEngine.isPlayingAudio && self.appState?.isSessionActive == true && self.appState?.isMuted == false {
+                        self.appState?.orbState = .listening
+                    }
                 }
             }
 
@@ -233,9 +490,12 @@ final class VoiceController {
 
             var payload: [String: Any] = [
                 "request_id": requestID,
-                "voice": appState.selectedVoiceID,
+                "voice": appState.activeVoiceID,
                 "speed": Double(appState.speechSpeed),
-                "system_prompt": appState.systemPrompt
+                "stt_language": appState.selectedSTTLanguage,
+                "stt_delay_ms": appState.selectedSTTDelayMs,
+                "system_prompt": appState.systemPrompt,
+                "enable_tools": appState.mcpToolsEnabled
             ]
             if let audioB64 { payload["audio_b64"] = audioB64 }
             if let text { payload["text"] = text }
@@ -276,6 +536,63 @@ final class VoiceController {
                             appState.messages.append(ChatMessage(role: .user, text: tx))
                         }
 
+                    case "tool_call":
+                        let callID = obj["id"] as? String ?? UUID().uuidString
+                        let name = obj["name"] as? String ?? "tool"
+                        let server = obj["server"] as? String ?? "mcp"
+                        let argsDict = obj["arguments"] as? [String: Any] ?? [:]
+                        let argsSummary: String
+                        if let jsonData = try? JSONSerialization.data(withJSONObject: argsDict),
+                           let str = String(data: jsonData, encoding: .utf8),
+                           !argsDict.isEmpty {
+                            argsSummary = str
+                        } else {
+                            argsSummary = ""
+                        }
+                        let record = ToolCallRecord(
+                            id: callID,
+                            name: name,
+                            server: server,
+                            argumentsSummary: argsSummary
+                        )
+                        turnToolCalls.append(record)
+                        if let idx = appState.messages.firstIndex(where: { $0.id == assistantMsgID }) {
+                            appState.messages[idx].toolCalls.append(record)
+                        }
+                        appState.recentToolCalls.insert(record, at: 0)
+                        if appState.recentToolCalls.count > 50 {
+                            appState.recentToolCalls.removeLast(appState.recentToolCalls.count - 50)
+                        }
+                        appState.orbState = .toolCall
+                        self.sidecar.appendLog("MCP call: \(name) (\(server)) \(argsSummary)")
+
+                    case "tool_result":
+                        let callID = obj["id"] as? String ?? ""
+                        let name = obj["name"] as? String ?? "tool"
+                        let result = obj["result"] as? String ?? ""
+                        let isError = obj["is_error"] as? Bool ?? false
+                        let durMs = obj["duration_ms"] as? Double
+                        let shortResult = String(result.prefix(240))
+                        if let idx = turnToolCalls.firstIndex(where: { $0.id == callID }) {
+                            turnToolCalls[idx].resultSummary = shortResult
+                            turnToolCalls[idx].isError = isError
+                            turnToolCalls[idx].durationMs = durMs
+                        }
+                        if let mIdx = appState.messages.firstIndex(where: { $0.id == assistantMsgID }),
+                           let tIdx = appState.messages[mIdx].toolCalls.firstIndex(where: { $0.id == callID }) {
+                            appState.messages[mIdx].toolCalls[tIdx].resultSummary = shortResult
+                            appState.messages[mIdx].toolCalls[tIdx].isError = isError
+                            appState.messages[mIdx].toolCalls[tIdx].durationMs = durMs
+                        }
+                        if let rIdx = appState.recentToolCalls.firstIndex(where: { $0.id == callID }) {
+                            appState.recentToolCalls[rIdx].resultSummary = shortResult
+                            appState.recentToolCalls[rIdx].isError = isError
+                            appState.recentToolCalls[rIdx].durationMs = durMs
+                        }
+                        appState.orbState = .toolResult
+                        let durText = durMs.map { "\(Int(round($0))) ms" } ?? "—"
+                        self.sidecar.appendLog("MCP result: \(name) (\(durText))\(isError ? " ERROR" : "")")
+
                     case "text_delta":
                         let delta = obj["text"] as? String ?? ""
                         guard !delta.isEmpty else { continue }
@@ -283,14 +600,21 @@ final class VoiceController {
                         if !insertedAssistant {
                             insertedAssistant = true
                             appState.messages.append(
-                                ChatMessage(id: assistantMsgID, role: .assistant, text: delta, firstAudioMs: firstAudioLatency)
+                                ChatMessage(
+                                    id: assistantMsgID,
+                                    role: .assistant,
+                                    text: delta,
+                                    firstAudioMs: firstAudioLatency,
+                                    toolCalls: turnToolCalls
+                                )
                             )
                         } else if let idx = appState.messages.firstIndex(where: { $0.id == assistantMsgID }) {
                             appState.messages[idx].text += delta
                         }
 
                     case "audio_pcm":
-                        guard let pcmB64 = obj["pcm_b64"] as? String, !pcmB64.isEmpty else { continue }
+                        guard self.activeRequestID == requestID,
+                              let pcmB64 = obj["pcm_b64"] as? String, !pcmB64.isEmpty else { continue }
                         let sr = obj["sample_rate"] as? Int ?? 24_000
                         if !self.audioEngine.isMuted {
                             appState.orbState = .speaking
@@ -305,7 +629,7 @@ final class VoiceController {
                         let mem = obj["memory_mb"] as? Double ?? 0
                         firstAudioLatency = firstAudio > 0 ? firstAudio : nil
                         appState.metrics = LatencyMetrics(
-                            sttMs: stt,
+                            sttMs: stt > 0 ? stt : precomputedSttMs,
                             ttftMs: ttft,
                             firstAudioMs: firstAudio,
                             totalMs: total,

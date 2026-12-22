@@ -1,5 +1,7 @@
 # Xcode / macOS build artifacts
 .derivedData/
+.derivedData-release/
+dist/
 build/
 DerivedData/
 xcuserdata/

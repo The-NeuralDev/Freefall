@@ -30,6 +30,8 @@ final class SidecarSupervisor {
     // Per-model cache inventory (downloaded / size / downloading / error)
     private(set) var modelInventory: [String: ModelInventoryItem] = [:]
     private(set) var freeDiskGB: Double = 0
+    private(set) var customModelsPath: String = UserDefaults.standard.string(forKey: "freefall.modelsDirectory") ?? ""
+    private(set) var mcpStatus: MCPStatusResponse?
     private var inventoryPollTask: Task<Void, Never>?
     private var startTask: Task<Void, Never>?
 
@@ -54,10 +56,9 @@ final class SidecarSupervisor {
     }
 
     static let knownModels: [String] = [
-        "lukey03/Qwen3.5-9B-abliterated-MLX-4bit",
-        "mlx-community/Qwen3-8B-abliterated-v2-mxfp4",
-        "mlx-community/parakeet-tdt-0.6b-v3",
-        "mlx-community/Kokoro-82M-bf16"
+        LLMModelOption.gemma4E4BID,
+        STTModelOption.nemotronStreamingID,
+        TTSModelOption.kokoroID
     ]
 
     var baseURL: URL? {
@@ -71,8 +72,31 @@ final class SidecarSupervisor {
     }
 
     var isVenvInstalled: Bool {
-        guard let py = locatePythonExecutable() else { return false }
-        return FileManager.default.isExecutableFile(atPath: py.path)
+        guard let dir = sidecarDirectory ?? locateSidecarDirectory() else { return false }
+        let fm = FileManager.default
+        let venv = dir.appendingPathComponent(".venv")
+        let py = venv.appendingPathComponent("bin/python3")
+        let uvicorn = venv.appendingPathComponent("bin/uvicorn")
+        guard fm.isExecutableFile(atPath: py.path),
+              fm.isExecutableFile(atPath: uvicorn.path) else {
+            return false
+        }
+        let readyMarker = venv.appendingPathComponent(".freefall_ready")
+        if fm.fileExists(atPath: readyMarker.path) {
+            return true
+        }
+        // Fallback for working venvs created before the ready marker existed.
+        let libDir = venv.appendingPathComponent("lib")
+        guard let pyDirs = try? fm.contentsOfDirectory(at: libDir, includingPropertiesForKeys: nil) else {
+            return false
+        }
+        return pyDirs.contains { pyDir in
+            let sp = pyDir.appendingPathComponent("site-packages")
+            return fm.fileExists(atPath: sp.appendingPathComponent("mlx").path)
+                && fm.fileExists(atPath: sp.appendingPathComponent("mlx_lm").path)
+                && fm.fileExists(atPath: sp.appendingPathComponent("mlx_audio").path)
+                && fm.fileExists(atPath: sp.appendingPathComponent("fastapi").path)
+        }
     }
 
     init() {
@@ -87,9 +111,75 @@ final class SidecarSupervisor {
         modelInventory[modelID] ?? ModelInventoryItem(id: modelID, downloaded: false, sizeMB: 0, downloading: false, error: "")
     }
 
+    static let modelsDirectoryDefaultsKey = "freefall.modelsDirectory"
+
+    static var defaultModelsDirectory: URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents", isDirectory: true)
+        return docs.appendingPathComponent("Freefall/models", isDirectory: true)
+    }
+
+    var isUsingCustomModelsDirectory: Bool {
+        !customModelsPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     var modelsDirectory: URL? {
-        guard let dir = sidecarDirectory ?? locateSidecarDirectory() else { return nil }
-        return dir.deletingLastPathComponent().appendingPathComponent("models", isDirectory: true)
+        let trimmed = customModelsPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            let expanded = (trimmed as NSString).expandingTildeInPath
+            return URL(fileURLWithPath: expanded, isDirectory: true)
+        }
+        return Self.defaultModelsDirectory
+    }
+
+    var displayModelsPath: String {
+        let path = modelsDirectory?.path ?? Self.defaultModelsDirectory.path
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        if path.hasPrefix(home) {
+            return "~" + path.dropFirst(home.count)
+        }
+        return path
+    }
+
+    func setModelsDirectory(_ url: URL?) {
+        let fm = FileManager.default
+        if let url {
+            let cleanPath = url.standardizedFileURL.path
+            let defaultPath = Self.defaultModelsDirectory.standardizedFileURL.path
+            if cleanPath == defaultPath {
+                customModelsPath = ""
+                UserDefaults.standard.removeObject(forKey: Self.modelsDirectoryDefaultsKey)
+            } else {
+                customModelsPath = cleanPath
+                UserDefaults.standard.set(cleanPath, forKey: Self.modelsDirectoryDefaultsKey)
+            }
+        } else {
+            customModelsPath = ""
+            UserDefaults.standard.removeObject(forKey: Self.modelsDirectoryDefaultsKey)
+        }
+
+        if let target = modelsDirectory {
+            try? fm.createDirectory(at: target, withIntermediateDirectories: true)
+        }
+        refreshLocalModelInventory()
+
+        if let base = baseURL, let target = modelsDirectory {
+            Task { [weak self] in
+                guard let self else { return }
+                var req = URLRequest(url: base.appendingPathComponent("v1/models/dir"))
+                req.httpMethod = "POST"
+                req.setValue("Bearer \(self.authToken)", forHTTPHeaderField: "Authorization")
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.httpBody = try? JSONSerialization.data(withJSONObject: ["path": target.path])
+                if let (data, resp) = try? await URLSession.shared.data(for: req),
+                   let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                   let decoded = try? JSONDecoder().decode(ModelInventoryResponse.self, from: data) {
+                    var dict: [String: ModelInventoryItem] = [:]
+                    for item in decoded.models { dict[item.id] = item }
+                    self.modelInventory = dict
+                }
+            }
+        }
     }
 
     private func modelDirectory(for modelID: String) -> URL? {
@@ -133,8 +223,27 @@ final class SidecarSupervisor {
                     if let attrs = try? fm.attributesOfItem(atPath: path),
                        let sz = attrs[.size] as? Int64 {
                         totalBytes += sz
-                        if name.hasSuffix(".safetensors") || sz > 20 * 1024 * 1024 {
+                        if name.hasSuffix(".safetensors")
+                            || name.hasSuffix(".npz")
+                            || name.hasSuffix(".gguf")
+                            || name.hasSuffix(".bin")
+                            || name.hasSuffix(".mlx") {
                             hasWeights = true
+                        }
+                    }
+                }
+                let indexURL = repoDir.appendingPathComponent("model.safetensors.index.json")
+                if fm.fileExists(atPath: indexURL.path),
+                   let data = try? Data(contentsOf: indexURL),
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let weightMap = obj["weight_map"] as? [String: String] {
+                    let shards = Set(weightMap.values)
+                    if !shards.isEmpty {
+                        let allPresent = shards.allSatisfy { fm.fileExists(atPath: repoDir.appendingPathComponent($0).path) }
+                        if !allPresent {
+                            hasWeights = false
+                        } else if hasIncomplete {
+                            hasIncomplete = false
                         }
                     }
                 }
@@ -235,6 +344,25 @@ final class SidecarSupervisor {
 
         await ensureStartedForDownloads()
 
+        guard process?.isRunning == true, baseURL != nil else {
+            let reason: String
+            switch connectionState {
+            case .error(let msg), .setupRequired(let msg):
+                reason = msg
+            default:
+                reason = "Sidecar failed to start. Check Diagnostics → Sidecar Logs."
+            }
+            modelInventory[modelID] = ModelInventoryItem(
+                id: modelID,
+                downloaded: false,
+                sizeMB: 0,
+                downloading: false,
+                error: reason
+            )
+            appendLog("ERROR starting download for \(modelID): \(reason)")
+            return
+        }
+
         guard let body = try? JSONSerialization.data(withJSONObject: ["model_id": modelID]),
               let req = authorizedRequest(path: "/v1/models/download", method: "POST", body: body, timeout: 15) else {
             modelInventory[modelID] = ModelInventoryItem(
@@ -271,6 +399,44 @@ final class SidecarSupervisor {
         for id in modelIDs where !inventoryItem(for: id).downloaded && !inventoryItem(for: id).downloading {
             Task { await downloadModel(id) }
         }
+    }
+
+    /// Starts parallel downloads for any missing models in `modelIDs` and waits
+    /// until all active downloads settle. Returns `true` only if every requested
+    /// model is completely downloaded on disk.
+    func downloadModelsAndWait(_ modelIDs: [String]) async -> Bool {
+        await refreshModelInventory()
+        let missing = modelIDs.filter { !inventoryItem(for: $0).downloaded }
+        if missing.isEmpty {
+            return true
+        }
+
+        appendLog("Auto-downloading \(missing.count) model(s) in parallel…")
+        await withTaskGroup(of: Void.self) { group in
+            for id in missing where !inventoryItem(for: id).downloading {
+                group.addTask { @MainActor [weak self] in
+                    await self?.downloadModel(id)
+                }
+            }
+        }
+
+        while !Task.isCancelled {
+            let stillDownloading = missing.contains { inventoryItem(for: $0).downloading }
+            if !stillDownloading {
+                break
+            }
+            if inventoryPollTask == nil {
+                await refreshModelInventory()
+                if !missing.contains(where: { inventoryItem(for: $0).downloading }) {
+                    break
+                }
+            }
+            try? await Task.sleep(for: .milliseconds(350))
+        }
+
+        guard !Task.isCancelled else { return false }
+        await refreshModelInventory()
+        return missing.allSatisfy { inventoryItem(for: $0).downloaded }
     }
 
     func cancelDownload(_ modelID: String) async {
@@ -313,6 +479,36 @@ final class SidecarSupervisor {
             await deleteModel(id)
         }
         await refreshModelInventory()
+    }
+
+    /// Unloads all resident MLX models, prompt KV caches, and Metal buffer cache from RAM
+    /// without deleting any downloaded model files from disk.
+    /// Returns the approximate amount of freed memory in MB, or `nil` if offline or failed.
+    func clearMemory() async -> Double? {
+        guard let req = authorizedRequest(path: "/v1/models/unload", method: "POST", timeout: 20) else {
+            return nil
+        }
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                appendLog("Clear memory failed (HTTP \(code)).")
+                return nil
+            }
+            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            let freedMB = (obj?["freed_mb"] as? NSNumber)?.doubleValue ?? 0
+            let unloadedCount = (obj?["unloaded_count"] as? NSNumber)?.intValue ?? 0
+            await refreshHealth()
+            if freedMB > 0 {
+                appendLog("Cleared memory: released \(ModelInventoryItem.formatMB(freedMB)) (\(unloadedCount) model(s) unloaded).")
+            } else {
+                appendLog("Cleared MLX memory cache (\(unloadedCount) model(s) unloaded).")
+            }
+            return freedMB
+        } catch {
+            appendLog("Clear memory error: \(error.localizedDescription)")
+            return nil
+        }
     }
 
     func deleteModel(_ modelID: String) async {
@@ -395,8 +591,9 @@ final class SidecarSupervisor {
             proc.currentDirectoryURL = dir
             proc.arguments = [script.path]
 
+            let home = FileManager.default.homeDirectoryForCurrentUser.path
             var env = ProcessInfo.processInfo.environment
-            env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+            env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:\(home)/.local/bin:\(home)/.cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin"
             env["PYTHONUNBUFFERED"] = "1"
             proc.environment = env
 
@@ -456,7 +653,7 @@ final class SidecarSupervisor {
                 await onReady()
             }
             setupProgress = 1.0
-            setupStage = "Ready"
+            setupStage = lastHealth?.ready == true ? "Ready" : "Engine ready"
         } else {
             let msg = setupError.isEmpty ? "Setup exited with code \(exitCode). Check Diagnostics → Sidecar Logs." : setupError
             setupError = msg
@@ -475,7 +672,11 @@ final class SidecarSupervisor {
                 setupStage = stage
                 connectionState = .loadingModels(stage)
                 if stage.localizedCaseInsensitiveContains("installer") {
-                    setupProgress = max(setupProgress, 0.35)
+                    setupProgress = max(setupProgress, 0.25)
+                } else if stage.localizedCaseInsensitiveContains("python 3.12") {
+                    setupProgress = max(setupProgress, 0.42)
+                } else if stage.localizedCaseInsensitiveContains("mlx runtime") || stage.localizedCaseInsensitiveContains("verifying") {
+                    setupProgress = max(setupProgress, 0.90)
                 } else if stage.localizedCaseInsensitiveContains("mlx") {
                     setupProgress = max(setupProgress, 0.55)
                 }
@@ -512,7 +713,7 @@ final class SidecarSupervisor {
         }
         sidecarDirectory = dir
 
-        guard let python = locatePythonExecutable() else {
+        guard isVenvInstalled, let python = locatePythonExecutable() else {
             connectionState = .setupRequired("MLX virtual environment not installed yet.")
             appendLog("INFO: Run \(setupCommand) to install Python 3.12 + mlx-lm + mlx-audio.")
             return
@@ -543,7 +744,9 @@ final class SidecarSupervisor {
         var env = ProcessInfo.processInfo.environment
         env["FREEFALL_TOKEN"] = authToken
         env["FREEFALL_PARENT_PID"] = "\(getpid())"
-        env["FREEFALL_MODELS_DIR"] = dir.deletingLastPathComponent().appendingPathComponent("models").path
+        let targetModelsDir = modelsDirectory ?? Self.defaultModelsDirectory
+        try? FileManager.default.createDirectory(at: targetModelsDir, withIntermediateDirectories: true)
+        env["FREEFALL_MODELS_DIR"] = targetModelsDir.path
         env["PYTHONUNBUFFERED"] = "1"
         proc.environment = env
 
@@ -572,8 +775,13 @@ final class SidecarSupervisor {
                 self.stderrPipe?.fileHandleForReading.readabilityHandler = nil
                 self.appendLog("Sidecar exited (status \(p.terminationStatus)).")
                 self.process = nil
+                self.port = 0
                 if case .stopped = self.connectionState { return }
-                self.connectionState = .stopped
+                if p.terminationStatus != 0 {
+                    self.connectionState = .error("Sidecar exited unexpectedly (status \(p.terminationStatus)). Check Diagnostics → Sidecar Logs.")
+                } else {
+                    self.connectionState = .stopped
+                }
             }
         }
 
@@ -581,8 +789,11 @@ final class SidecarSupervisor {
             try proc.run()
             process = proc
             await waitUntilHealthy()
-            startHealthLoop()
+            if process?.isRunning == true {
+                startHealthLoop()
+            }
         } catch {
+            port = 0
             connectionState = .error("Failed to launch sidecar: \(error.localizedDescription)")
             appendLog("ERROR: \(error.localizedDescription)")
         }
@@ -597,6 +808,8 @@ final class SidecarSupervisor {
         stderrPipe?.fileHandleForReading.readabilityHandler = nil
         connectionState = .stopped
         lastHealth = nil
+        mcpStatus = nil
+        port = 0
 
         if let proc = process, proc.isRunning {
             proc.terminate()
@@ -648,6 +861,7 @@ final class SidecarSupervisor {
             guard process?.isRunning == true else { return }
             if await refreshHealth() != nil {
                 appendLog("Sidecar healthy on 127.0.0.1:\(port).")
+                await refreshMCPStatus()
                 return
             }
             try? await Task.sleep(for: .milliseconds(350))
@@ -687,13 +901,53 @@ final class SidecarSupervisor {
         logs.removeAll()
     }
 
+    // MARK: - MCP Servers
+
+    func refreshMCPStatus() async {
+        guard let req = authorizedRequest(path: "/v1/mcp/status", timeout: 5) else { return }
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else { return }
+            mcpStatus = try JSONDecoder().decode(MCPStatusResponse.self, from: data)
+        } catch {
+            appendLog("MCP status error: \(error.localizedDescription)")
+        }
+    }
+
+    func reloadMCPServers() async {
+        guard let req = authorizedRequest(path: "/v1/mcp/reload", method: "POST", timeout: 15) else { return }
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else { return }
+            mcpStatus = try JSONDecoder().decode(MCPStatusResponse.self, from: data)
+            appendLog("MCP servers reloaded (\(mcpStatus?.tools.count ?? 0) tools).")
+        } catch {
+            appendLog("MCP reload error: \(error.localizedDescription)")
+        }
+    }
+
+    func setMCPServerEnabled(_ name: String, enabled: Bool) async {
+        guard let body = try? JSONSerialization.data(withJSONObject: ["name": name, "enabled": enabled]),
+              let req = authorizedRequest(path: "/v1/mcp/server/toggle", method: "POST", body: body, timeout: 15) else {
+            return
+        }
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else { return }
+            mcpStatus = try JSONDecoder().decode(MCPStatusResponse.self, from: data)
+            appendLog("MCP server '\(name)' \(enabled ? "enabled" : "disabled").")
+        } catch {
+            appendLog("MCP toggle error: \(error.localizedDescription)")
+        }
+    }
+
     // MARK: - Locators
 
     private func locateSidecarDirectory() -> URL? {
         let fm = FileManager.default
-        if let res = Bundle.main.resourceURL?.appendingPathComponent("Sidecar"),
-           fm.fileExists(atPath: res.appendingPathComponent("server.py").path) {
-            return res
+        if let bundled = Bundle.main.resourceURL?.appendingPathComponent("Sidecar"),
+           fm.fileExists(atPath: bundled.appendingPathComponent("server.py").path) {
+            return prepareWritableSidecarDirectory(from: bundled)
         }
 
         // Source-relative lookup for Xcode development runs
@@ -706,6 +960,41 @@ final class SidecarSupervisor {
             dir = dir.deletingLastPathComponent()
         }
         return nil
+    }
+
+    /// Copies the lightweight bundled Sidecar scripts into ~/Library/Application Support/Freefall/Sidecar/
+    /// so setup.sh can safely create .venv/.tools without modifying the signed /Applications/Freefall.app bundle.
+    private func prepareWritableSidecarDirectory(from bundled: URL) -> URL? {
+        let fm = FileManager.default
+        guard let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+            return bundled
+        }
+        let target = appSupport.appendingPathComponent("Freefall/Sidecar", isDirectory: true)
+        do {
+            try fm.createDirectory(at: target, withIntermediateDirectories: true)
+            let files = try fm.contentsOfDirectory(at: bundled, includingPropertiesForKeys: [.isDirectoryKey])
+            for src in files {
+                let name = src.lastPathComponent
+                if name == ".venv" || name == ".tools" || name == "__pycache__" || name.hasPrefix(".DS_Store") {
+                    continue
+                }
+                let dst = target.appendingPathComponent(name)
+                if fm.fileExists(atPath: dst.path) {
+                    if fm.contentsEqual(atPath: src.path, andPath: dst.path) {
+                        continue
+                    }
+                    try fm.removeItem(at: dst)
+                }
+                try fm.copyItem(at: src, to: dst)
+                if name == "setup.sh" {
+                    try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dst.path)
+                }
+            }
+            return target
+        } catch {
+            appendLog("ERROR preparing Sidecar directory: \(error.localizedDescription)")
+            return bundled
+        }
     }
 
     private func locatePythonExecutable() -> URL? {
@@ -751,5 +1040,36 @@ final class SidecarSupervisor {
         }
         guard nameResult == 0 else { return 0 }
         return Int(UInt16(bigEndian: addr.sin_port))
+    }
+
+    func synthesizeVoicePreview(voiceID: String, speed: Double) async throws -> Data {
+        if baseURL == nil {
+            await start()
+        }
+        guard let base = baseURL else {
+            throw NSError(domain: "Freefall", code: 1, userInfo: [NSLocalizedDescriptionKey: "Engine is not running."])
+        }
+        var req = URLRequest(url: base.appendingPathComponent("v1/tts/preview"))
+        req.httpMethod = "POST"
+        req.timeoutInterval = 30
+        req.setValue("Bearer \(authToken)", forHTTPHeaderField: "Authorization")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: [
+            "voice": voiceID,
+            "speed": speed,
+            "text": "Hey, I am Freefall. This is how I sound."
+        ])
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        if let http = resp as? HTTPURLResponse, http.statusCode != 200 {
+            let msg: String
+            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let detail = obj["detail"] as? String {
+                msg = detail
+            } else {
+                msg = "Preview failed (\(http.statusCode))."
+            }
+            throw NSError(domain: "Freefall", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: msg])
+        }
+        return data
     }
 }

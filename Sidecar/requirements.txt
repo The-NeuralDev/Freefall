@@ -11,3 +11,5 @@ phonemizer-fork>=3.3.0
 espeakng-loader>=0.2.4
 spacy>=3.8.0
 huggingface-hub>=0.29.0
+requests>=2.31.0
+ddgs>=9.0.0

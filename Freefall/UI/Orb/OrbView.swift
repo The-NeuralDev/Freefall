@@ -143,6 +143,8 @@ private struct AIOrbCanvas: View {
 
     var body: some View {
         let resolvedPreset = preset
+        let usePalette = customTint == nil && (tone == .primary || tone == .muted)
+        let paletteSoftness = tone == .muted ? 0.85 : 1.0
         let tintRGB = customTint.flatMap(rgbComponents(from:)) ?? tone.resolvedColor(isDark: isDark)
         let effectiveSpeed = resolvedPreset.speed * speedMultiplier
 
@@ -169,7 +171,17 @@ private struct AIOrbCanvas: View {
                         var path = Path()
                         path.move(to: CGPoint(x: line.x1, y: line.y1))
                         path.addLine(to: CGPoint(x: line.x2, y: line.y2))
-                        let shading = AIOrbEngine.inkColor(white: line.white, alpha: line.a, isDark: isDark, tint: tintRGB)
+                        let shading = usePalette
+                            ? AIOrbEngine.paletteColor(
+                                x: (line.x1 + line.x2) * 0.5,
+                                y: (line.y1 + line.y2) * 0.5,
+                                size: logicalSize,
+                                time: timeValue,
+                                white: line.white,
+                                alpha: line.a,
+                                softness: paletteSoftness
+                            )
+                            : AIOrbEngine.inkColor(white: line.white, alpha: line.a, isDark: isDark, tint: tintRGB)
                         context.stroke(path, with: shading, lineWidth: line.w)
                     }
                 }
@@ -181,7 +193,17 @@ private struct AIOrbCanvas: View {
                         width: dot.r * 2,
                         height: dot.r * 2
                     )
-                    let shading = AIOrbEngine.inkColor(white: dot.white, alpha: dot.a, isDark: isDark, tint: tintRGB)
+                    let shading = usePalette
+                        ? AIOrbEngine.paletteColor(
+                            x: dot.x,
+                            y: dot.y,
+                            size: logicalSize,
+                            time: timeValue,
+                            white: dot.white,
+                            alpha: dot.a,
+                            softness: paletteSoftness
+                        )
+                        : AIOrbEngine.inkColor(white: dot.white, alpha: dot.a, isDark: isDark, tint: tintRGB)
                     context.fill(Path(ellipseIn: rect), with: shading)
                 }
             }
@@ -228,22 +250,42 @@ struct OrbView: View {
     }
 }
 
-// MARK: - Floating top-center orb (pure transparent background for all states)
+// MARK: - Floating top-center orb (smooth translucent black radial fade to transparent edges)
 
 struct OrbChromeView: View {
     @Bindable var appState: AppState
 
     var body: some View {
-        AIOrbView(
-            state: appState.orbState,
-            displaySize: 84,
-            presetBucket: .lg,
-            dotSizeMultiplier: 1.0,
-            audioLevel: appState.isSessionActive && !appState.isMuted ? appState.level : 0,
-            settleAfterSeconds: nil
-        )
+        ZStack {
+            Circle()
+                .fill(
+                    RadialGradient(
+                        stops: [
+                            .init(color: Color.black.opacity(0.36), location: 0.00),
+                            .init(color: Color.black.opacity(0.24), location: 0.32),
+                            .init(color: Color.black.opacity(0.11), location: 0.58),
+                            .init(color: Color.black.opacity(0.03), location: 0.80),
+                            .init(color: .clear, location: 1.00)
+                        ],
+                        center: .center,
+                        startRadius: 2,
+                        endRadius: 56
+                    )
+                )
+                .frame(width: 118, height: 118)
+
+            AIOrbView(
+                state: appState.orbState,
+                displaySize: 84,
+                presetBucket: .lg,
+                dotSizeMultiplier: 1.08,
+                audioLevel: appState.isSessionActive && !appState.isMuted ? appState.level : 0,
+                settleAfterSeconds: nil
+            )
+            .shadow(color: Color.black.opacity(0.32), radius: 2, x: 0, y: 1)
+        }
         .allowsHitTesting(false)
-        .frame(width: 104, height: 104)
+        .frame(width: 124, height: 124)
         .background(Color.clear)
         .environment(\.colorScheme, .dark)
     }

@@ -1,6 +1,6 @@
 # Freefall — Engineering Progress & Agent Handoff
 
-> Last updated: **2026-12-21**
+> Last updated: **2026-12-22**
 > Goal (current milestone): Nail **local live voice conversation** with the **transparent floating 21st.dev Orb** on **Apple Silicon M3/M4 16 GB** before expanding into screen/AX/camera/computer-use phases from [Build Plan.md](Build%20Plan.md).
 
 ---
@@ -108,6 +108,7 @@ Binds strictly to `127.0.0.1:<random_free_port>`. Requires `Authorization: Beare
 | `/v1/models/inventory` | `GET` | Real cache status for all 6 `KNOWN_MODELS`: `downloaded`, `size_mb`, `downloaded_mb` (incl. `.incomplete`), `total_mb`, `progress`, `downloading`, `error` |
 | `/v1/models/download` | `POST` | `{model_id}` — spawns an **independent daemon thread** per model (true concurrent parallel downloads, fetches exact `total_mb` via `HfApi().model_info(..., files_metadata=True)` then runs `snapshot_download`) |
 | `/v1/models/delete` | `POST` | `{model_id}` — unloads resident model on `MLX_EXECUTOR`, removes repo dir, safely prunes unreferenced shared Xet blobs |
+| `/v1/models/unload` | `POST` | Unloads all resident models, clears prompt KV caches, resets warmed STT/TTS flags, runs `gc.collect()` + `mx.clear_cache()`, and returns `freed_mb`, `unloaded_count`, `memory_mb`, and `cache_memory_mb` (never deletes disk files) |
 | `/v1/mode` | `POST` | `{mode, stt_model?, llm_model?, tts_model?, native_model?}` — unloads opposite stack first to protect 16 GB RAM, then loads target mode on `MLX_EXECUTOR` |
 | `/v1/turn/smart` | `POST` (SSE) | `Parakeet TDT 0.6B v3` STT → `Qwen3.5-9B-abliterated` / `Qwen3-8B-abliterated` (`stream_generate`) → `ClauseChunker` → `Kokoro-82M` 24 kHz PCM16 |
 | `/v1/turn/native` | `POST` (SSE) | `LFM2.5-Audio-1.5B` `generate_interleaved` → text deltas + overlapped 24 kHz PCM16 chunks |
@@ -156,7 +157,44 @@ Binds strictly to `127.0.0.1:<random_free_port>`. Requires `Authorization: Beare
 
 ---
 
-## 7. Known Gaps & Recommended Next Steps
+## 7. Memory Audit & Controls (Apple M4 16 GB — 2026-12-22)
+
+Live measurement taken with **Freefall closed** (`top -l 1 -o mem`, `vm_stat`, `sysctl vm.swapusage`) after Freefall reached **`13.5 / 16 GB` (85% RAM)** in the sidebar ring during active use:
+
+- **System baseline (without Freefall running)**: **`8.06 GB` used (`50.4%`)** via Freefall's formula (`total - free - external`; `7.47 GB` anon+wired+compressed; `top` `PhysMem: 11G used (1866M wired, 2046M compressor), 4420M unused`).
+- **Swap**: **`4.15 GB` used** (`4150.88M / 5120.00M` allocated) from prior pressure.
+- **Physical footprints (`MEM` in `top`, incl. compressed/swapped pages)**:
+
+| Process / Group | Memory (`MEM`) | Notes |
+| --- | ---: | --- |
+| `Xcode` | `3.10 GB` | `2.24 GB` compressed |
+| `lldb-rpc-server` (debugger) | `3.03 GB` | `2.98 GB` compressed |
+| `Safari` + `WebKit` tabs (top 10) | `1.66 GB` | Mostly compressed background tabs |
+| Coding assistant (`localharness_ext` + `agy_acp_server`) | `0.90 GB` | Active only while coding |
+| `WindowServer` | `0.62 GB` | System compositor |
+| `SourceKitService` + `SWBBuildService` | `0.62 GB` | Xcode indexing/build |
+| `Messages` + `Siri AI` + `Mail` | `0.59 GB` | Background macOS apps |
+
+- **Key takeaways**:
+  - **Dev tooling alone (`Xcode` + `lldb-rpc-server` + `SourceKitService` + `SWBBuildService`) holds `~6.75 GB`.** Running Freefall standalone without Xcode/LLDB reclaims ~6.75 GB of headroom immediately.
+  - **Freefall's own runtime delta is `~5.4 GB`** (`13.5 − 8.06 GB`), matching the active curated stack: `Gemma 4 E4B` (`~4.8 GB`) + `Nemotron 3.5 Streaming` (`~721 MB`) + `Kokoro 82M` (`~371 MB`).
+  - **Two code-level inefficiencies in `Sidecar/server.py`**:
+    1. **No `mx.set_cache_limit(...)`** is configured, so MLX's Metal buffer pool is uncapped and holds freed tensors instead of returning them to macOS.
+    2. **Duplicate KV prompt caches**: `_prefix_cache`, `_session_cache`, and per-turn `_clone_prompt_cache(...)` hold multiple copies of KV tensors in GPU memory.
+- **Controls implemented (2026-12-22)**:
+  - `Sidecar/server.py`: Added `cache_memory_mb()`, reset `_warmed_stt_id` / `_warmed_tts_key` in `unload_smart()`, and added `POST /v1/models/unload`.
+  - `Freefall/Voice/SidecarSupervisor.swift`: Added `clearMemory()` calling `/v1/models/unload` and refreshing health state.
+  - `Freefall/UI/Settings/ModelsVoiceView.swift`: Renamed **`Clear Cache` → `Delete Models`** (`trash` icon + confirmation dialog), added **`Clear Memory`** beside it (`memorychip` icon, spinner, safe disable states, released-MB feedback), and renamed popover **`Clear All` → `Delete All`** (`trash` icon).
+- **Strategy for upcoming computer-control phase (16 GB M4)**:
+  1. Prefer structured **Accessibility API (`AXUIElement`)**, **AppleScript/Shortcuts**, and **MCP tools** over vision loops (~10–50 MB vs GBs).
+  2. Reuse the already-loaded **Gemma 4 E4B** on demand for occasional downscaled screenshot checks instead of loading a second VLM.
+  3. Set **`mx.set_cache_limit(...)`** (e.g. `512 MB–1 GB`) and avoid keeping duplicate `_prefix_cache` + `_session_cache` copies (or bound `max_kv_size` / quantize KV cache).
+  4. Wire idle auto-unload (e.g. 10–15 min) and `DispatchSource.makeMemoryPressureSource` handlers to `POST /v1/models/unload`.
+  5. Benchmark and test computer-control flows standalone (without Xcode/LLDB attached).
+
+---
+
+## 8. Known Gaps & Recommended Next Steps
 
 1. **Refine audio quality & turn detection (highest impact right now)**:
    - Upgrade RMS energy VAD in `AudioEngine.swift` to **Silero VAD** (via `FluidAudio` Core ML on ANE, or lightweight ONNX/CoreML) so background fan/typing noise never triggers false turns or muddies utterance edges.
@@ -175,7 +213,7 @@ Binds strictly to `127.0.0.1:<random_free_port>`. Requires `Authorization: Beare
 
 ---
 
-## 8. Quick Verification Checklist for Next Agent
+## 9. Quick Verification Checklist for Next Agent
 
 ```bash
 # Build app

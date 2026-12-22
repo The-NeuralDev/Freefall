@@ -244,6 +244,19 @@ Target machine: base M4, 16 GB unified memory, ~120 GB/s memory bandwidth. All l
 - Not supported on 16 GB: Qwen3.8-27B (15 GB), and Sesame CSM loaded alongside a 9B model.
 - Optional: `macos-agent-9b` 4-bit for better grounding. Allow it only if `ProcessInfo.physicalMemory` is 16 GB **and** the user accepts a "may slow other apps" warning. Fall back to 4B automatically if the system reports memory pressure (`DispatchSource.makeMemoryPressureSource` at the `.warning` level).
 
+**Measured baseline (Apple M4 16 GB, 2026-12-22)**
+Real measurement during voice development showed **`13.5 / 16 GB` (85% RAM)** used with **`4.15 GB` swap** (`5.12 GB` allocated). Re-measuring with Freefall closed revealed why:
+- **Baseline without Freefall**: **`8.06 GB` (`50.4%`)** used (`PhysMem: 11G used (1866M wired, 2046M compressor), 4420M unused`).
+- **Xcode dev tooling alone**: **`~6.75 GB`** (`Xcode` `3.10 GB`, `lldb-rpc-server` `3.03 GB`, `SourceKitService` + `SWBBuildService` `0.62 GB`), plus `Safari`/`WebKit` (`1.66 GB`), coding assistant (`0.90 GB`), `WindowServer` (`0.62 GB`), and `Messages`/`Siri AI`/`Mail` (`0.59 GB`).
+- **Freefall's own delta**: **`~5.4 GB`** (`Gemma 4 E4B` `~4.8 GB` + `Nemotron 3.5 Streaming` `~721 MB` + `Kokoro 82M` `~371 MB`).
+- **Sidecar findings**: `Sidecar/server.py` has **no `mx.set_cache_limit(...)`** (Metal buffer pool stays uncapped) and duplicates KV caches across `_prefix_cache`, `_session_cache`, and per-turn `_clone_prompt_cache(...)`.
+- **Computer-control memory plan for 16 GB**:
+  1. Never load a second VLM — reuse the single resident planner/VLM on demand with downscaled screenshots.
+  2. Default to **AX tree (`AXUIElement`) + AppleScript/Shortcuts + MCP tools** (~10–50 MB) and only attach images when AX fails or visual reasoning is required.
+  3. Cap MLX Metal cache via `mx.set_cache_limit(...)` (`512 MB–1 GB`) and deduplicate/bound KV prompt caches.
+  4. Reuse `POST /v1/models/unload` (already wired to Settings → **Clear Memory**) for idle auto-unload and `DispatchSource.makeMemoryPressureSource` fallback.
+  5. Measure acceptance criteria **standalone** (outside Xcode/LLDB) so dev tooling doesn't consume ~6.75 GB.
+
 **Expected latency (estimates)**
 | Action | 16 GB M4 |
 |---|---|
@@ -912,7 +925,7 @@ finished, not mid-sentence)? Answer only YES or NO.
 | AEC fails with some external speakers/headsets | Use VoiceProcessingIO; recommend headphones; raise the barge-in threshold when echo is detected (transcript similarity to the TTS text > 0.6 → ignore) |
 | Model output format drift between versions | Pin revisions; probe scripts; tolerant parsers with tests |
 | Python sidecar signing/notarization pain | Sign each Mach-O; helper location; fallback to mlx-swift in v2 |
-| Memory pressure on 16 GB Macs | Lite tier with one shared 4B–9B model; unload TTS when muted; warn the user |
+| Memory pressure on 16 GB Macs | Lite tier with one shared 4B–9B model; AX-first tools to skip images; cap `mx.set_cache_limit` & deduplicate KV caches; reuse `POST /v1/models/unload` on idle / memory pressure; test standalone outside Xcode/LLDB (measured ~6.75 GB dev-tooling overhead, §4.7) |
 | Apps with poor AX (Electron canvases, games) | Vision grounder + zoom refinement |
 | Prompt injection from screen/web | reason_source field, rules, confirmation, untrusted-content prompt |
 | License issues | Only Apache-2.0/MIT/CC-BY models in the manifest; license shown in UI; avoid CC-BY-NC models (Holo4-27B, F5-TTS, UI-Ins-7B) |
