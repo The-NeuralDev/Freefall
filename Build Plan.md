@@ -256,6 +256,8 @@ Real measurement during voice development showed **`13.5 / 16 GB` (85% RAM)** us
   3. Cap MLX Metal cache via `mx.set_cache_limit(...)` (`512 MB–1 GB`) and deduplicate/bound KV prompt caches.
   4. Reuse `POST /v1/models/unload` (already wired to Settings → **Clear Memory**) for idle auto-unload and `DispatchSource.makeMemoryPressureSource` fallback.
   5. Measure acceptance criteria **standalone** (outside Xcode/LLDB) so dev tooling doesn't consume ~6.75 GB.
+  6. **Silent Mac-control mode (default):** While executing multi-step Mac tasks, Freefall stays silent (no TTS synthesis during action loops) and shows live concise status in the Orb/bar. Eliminates TTS GPU contention and allows pausing/unloading TTS (`~371 MB`).
+  7. **Live Dictation Mode:** Intents like *"Open Notes and start typing whatever I say"* open/focus the target editor via `AXUIElement` and hand off exclusively to streaming STT → AX/Unicode `CGEvent` insertion (LLM and TTS stay idle, zero screenshots). Exit rules: (a) double-`Esc` or Stop button (instant), (b) wake-prefixed command after a pause (*"Freefall, stop typing"* / *"Freefall, I'm done"*, stripped before typing), (c) auto-pause if focus leaves the target text field/app, (d) 60 s silence timeout.
 
 **Expected latency (estimates)**
 | Action | 16 GB M4 |

@@ -136,6 +136,8 @@ TOOL_SYSTEM_ADDENDUM = (
 )
 
 MAX_HISTORY_TURNS = 8
+MLX_CACHE_LIMIT_BYTES = int(os.environ.get("FREEFALL_MLX_CACHE_LIMIT_MB", "768")) * 1024 * 1024
+MAX_SESSION_CACHE_TOKENS = int(os.environ.get("FREEFALL_MAX_SESSION_CACHE_TOKENS", "4096"))
 
 # MLX 0.33+ maintains GPU streams per thread; run ALL MLX calls on one dedicated worker thread.
 MLX_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="freefall-mlx")
@@ -200,11 +202,33 @@ class ModelManager:
         self._warmed_stt_id: Optional[str] = None
         self._warmed_tts_key: Optional[tuple[str, str]] = None
         self.last_cache_info: str = "miss"
+        self._cache_limit_applied: bool = False
+
+    def _apply_mlx_cache_limit(self) -> None:
+        if self._cache_limit_applied or MLX_CACHE_LIMIT_BYTES <= 0:
+            return
+        try:
+            import mlx.core as mx
+            if hasattr(mx, "set_cache_limit"):
+                mx.set_cache_limit(MLX_CACHE_LIMIT_BYTES)
+                self._cache_limit_applied = True
+            elif hasattr(mx, "metal") and hasattr(mx.metal, "set_cache_limit"):
+                mx.metal.set_cache_limit(MLX_CACHE_LIMIT_BYTES)
+                self._cache_limit_applied = True
+            if self._cache_limit_applied:
+                limit_mb = MLX_CACHE_LIMIT_BYTES / (1024 * 1024)
+                sys.stderr.write(
+                    f"[mlx] cache_limit={limit_mb:.0f}MB max_session_kv_tokens={MAX_SESSION_CACHE_TOKENS}\n"
+                )
+                sys.stderr.flush()
+        except Exception as exc:
+            sys.stderr.write(f"[mlx] failed to set cache limit: {exc}\n")
 
     def _clear_mlx_cache(self) -> None:
         gc.collect()
         try:
             import mlx.core as mx
+            self._apply_mlx_cache_limit()
             if hasattr(mx, "clear_cache"):
                 mx.clear_cache()
             elif hasattr(mx, "metal") and hasattr(mx.metal, "clear_cache"):
@@ -305,18 +329,23 @@ class ModelManager:
         """
         with self.lock:
             try:
-                # 1) Reuse incremental session cache if full_ids extends _session_ids
+                # 1) Transfer ownership of incremental session cache (zero copy on single MLX worker)
                 if (
                     self._session_key == cache_key
                     and self._session_cache is not None
                     and self._session_ids
                     and len(full_ids) > len(self._session_ids)
+                    and len(self._session_ids) <= MAX_SESSION_CACHE_TOKENS
                     and full_ids[: len(self._session_ids)] == self._session_ids
                 ):
-                    cloned = self._clone_prompt_cache(self._session_cache)
-                    if cloned is not None and self._kv_offset(cloned) == len(self._session_ids):
-                        self.last_cache_info = f"session({len(self._session_ids)}/{len(full_ids)})"
-                        return cloned, full_ids[len(self._session_ids) :]
+                    owned = self._session_cache
+                    owned_len = len(self._session_ids)
+                    self._session_key = None
+                    self._session_ids = []
+                    self._session_cache = None
+                    if self._kv_offset(owned) == owned_len:
+                        self.last_cache_info = f"session({owned_len}/{len(full_ids)})"
+                        return owned, full_ids[owned_len:]
 
                 # 2) Otherwise reuse/build static system+tools prefix cache
                 if prefix_ids and len(full_ids) > len(prefix_ids) and full_ids[: len(prefix_ids)] == prefix_ids:
@@ -345,6 +374,11 @@ class ModelManager:
         if cache is None or not token_ids:
             return
         with self.lock:
+            if len(token_ids) > MAX_SESSION_CACHE_TOKENS:
+                self._session_key = None
+                self._session_ids = []
+                self._session_cache = None
+                return
             offset = self._kv_offset(cache)
             if offset != len(token_ids):
                 return
@@ -561,6 +595,7 @@ class ModelManager:
             self.loading = True
             self.last_error = ""
             try:
+                self._apply_mlx_cache_limit()
                 target_stt = stt_model or self.stt_model_id
                 target_llm = llm_model or self.llm_model_id
                 target_tts = tts_model or self.tts_model_id

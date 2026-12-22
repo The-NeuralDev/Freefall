@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import Dispatch
 import Foundation
 import Observation
 
@@ -161,6 +162,13 @@ final class AppState {
     let orbPanel = OrbPanelController()
     let voice = VoiceController()
 
+    @ObservationIgnored private let idleUnloadTimeoutSeconds: TimeInterval = 10 * 60
+    @ObservationIgnored private let pressureUnloadCooldownSeconds: TimeInterval = 60
+    @ObservationIgnored private var lastActivityAt = Date()
+    @ObservationIgnored private var lastPressureUnloadAt = Date.distantPast
+    @ObservationIgnored private var idleUnloadTask: Task<Void, Never>?
+    @ObservationIgnored private var memoryPressureSource: DispatchSourceMemoryPressure?
+
     private enum Keys {
         static let onboardingStep = "freefall.onboardingStep"
         static let llmModel = "freefall.llmModel"
@@ -236,6 +244,7 @@ final class AppState {
 
         voice.bind(to: self)
         refreshMicrophoneAuthorization()
+        startMemoryWatchdogs()
     }
 
     func refreshMicrophoneAuthorization() {
@@ -280,6 +289,7 @@ final class AppState {
 
     func makeReady() {
         guard !isEngineBusy else { return }
+        markActivity()
         statusMessage = ""
         Task {
             if !voice.sidecar.isVenvInstalled {
@@ -287,6 +297,7 @@ final class AppState {
                 return
             }
             await voice.ensureModelsLoaded()
+            markActivity()
         }
     }
 
@@ -297,6 +308,7 @@ final class AppState {
             return
         }
         guard !isSessionActive, !isEngineBusy else { return }
+        markActivity()
         statusMessage = ""
         Task {
             if !voice.sidecar.isVenvInstalled {
@@ -307,6 +319,7 @@ final class AppState {
                 isLoadingMode = true
                 orbState = .thinking
                 await voice.ensureModelsLoaded()
+                markActivity()
                 guard voice.sidecar.lastHealth?.ready == true else {
                     orbState = .error
                     return
@@ -320,6 +333,7 @@ final class AppState {
     }
 
     func stopSession() {
+        markActivity()
         isSessionActive = false
         isMuted = false
         statusMessage = ""
@@ -353,10 +367,33 @@ final class AppState {
     }
 
     func sendTextMessage(_ text: String) {
-        voice.sendText(text)
+        markActivity()
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        if voice.sidecar.isVenvInstalled, voice.sidecar.lastHealth?.ready != true {
+            guard !isEngineBusy else {
+                statusMessage = "Models are loading — try again in a moment."
+                return
+            }
+            Task {
+                isLoadingMode = true
+                orbState = .thinking
+                await voice.ensureModelsLoaded()
+                markActivity()
+                guard voice.sidecar.lastHealth?.ready == true else {
+                    orbState = .error
+                    return
+                }
+                voice.sendText(trimmed)
+            }
+            return
+        }
+        voice.sendText(trimmed)
     }
 
     func resetConversation() {
+        markActivity()
         Task {
             await voice.resetConversation()
         }
@@ -395,7 +432,74 @@ final class AppState {
         }
     }
 
+    func markActivity() {
+        lastActivityAt = Date()
+    }
+
+    private func startMemoryWatchdogs() {
+        memoryPressureSource?.cancel()
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+        source.setEventHandler { [weak self, weak source] in
+            guard let self, let source else { return }
+            let event = source.data
+            Task { @MainActor [weak self] in
+                await self?.handleMemoryPressure(event)
+            }
+        }
+        source.resume()
+        memoryPressureSource = source
+
+        idleUnloadTask?.cancel()
+        idleUnloadTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(60))
+                guard !Task.isCancelled, let self else { return }
+                await self.checkIdleUnload()
+            }
+        }
+    }
+
+    private func hasLoadedModels() -> Bool {
+        guard let health = voice.sidecar.lastHealth else { return false }
+        return health.ready || !health.loadedModels.isEmpty
+    }
+
+    private func checkIdleUnload() async {
+        guard !isSessionActive, !isEngineBusy, hasLoadedModels() else { return }
+        guard Date().timeIntervalSince(lastActivityAt) >= idleUnloadTimeoutSeconds else { return }
+        voice.sidecar.appendLog("Idle for \(Int(idleUnloadTimeoutSeconds / 60)) min — auto-unloading models to free RAM.")
+        if await voice.sidecar.clearMemory() != nil {
+            metrics.memoryMB = 0
+        }
+    }
+
+    private func handleMemoryPressure(_ event: DispatchSource.MemoryPressureEvent) async {
+        guard hasLoadedModels(), !isEngineBusy else { return }
+        let now = Date()
+        guard now.timeIntervalSince(lastPressureUnloadAt) >= pressureUnloadCooldownSeconds else { return }
+
+        if isSessionActive {
+            if event.contains(.critical) {
+                lastPressureUnloadAt = now
+                statusMessage = "Low memory — consider stopping the session."
+                voice.sidecar.appendLog("macOS memory pressure critical during active session.")
+            }
+            return
+        }
+
+        let level = event.contains(.critical) ? "critical" : "warning"
+        lastPressureUnloadAt = now
+        voice.sidecar.appendLog("macOS memory pressure (\(level)) — auto-unloading idle models.")
+        if await voice.sidecar.clearMemory() != nil {
+            metrics.memoryMB = 0
+        }
+    }
+
     func shutdown() {
+        idleUnloadTask?.cancel()
+        idleUnloadTask = nil
+        memoryPressureSource?.cancel()
+        memoryPressureSource = nil
         stopSession()
         voice.sidecar.stop()
     }

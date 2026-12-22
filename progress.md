@@ -1,6 +1,6 @@
 # Freefall — Engineering Progress & Agent Handoff
 
-> Last updated: **2026-12-22**
+> Last updated: **2026-12-23**
 > Goal (current milestone): Nail **local live voice conversation** with the **transparent floating 21st.dev Orb** on **Apple Silicon M3/M4 16 GB** before expanding into screen/AX/camera/computer-use phases from [Build Plan.md](Build%20Plan.md).
 
 ---
@@ -189,8 +189,19 @@ Live measurement taken with **Freefall closed** (`top -l 1 -o mem`, `vm_stat`, `
   1. Prefer structured **Accessibility API (`AXUIElement`)**, **AppleScript/Shortcuts**, and **MCP tools** over vision loops (~10–50 MB vs GBs).
   2. Reuse the already-loaded **Gemma 4 E4B** on demand for occasional downscaled screenshot checks instead of loading a second VLM.
   3. Set **`mx.set_cache_limit(...)`** (e.g. `512 MB–1 GB`) and avoid keeping duplicate `_prefix_cache` + `_session_cache` copies (or bound `max_kv_size` / quantize KV cache).
-  4. Wire idle auto-unload (e.g. 10–15 min) and `DispatchSource.makeMemoryPressureSource` handlers to `POST /v1/models/unload`.
+  4. Wire idle auto-unload (10 min) and `DispatchSource.makeMemoryPressureSource` handlers to `POST /v1/models/unload`. *(Done 2026-12-23 in `AppState.swift` + auto-reload on text send.)*
   5. Benchmark and test computer-control flows standalone (without Xcode/LLDB attached).
+- **Step 1 memory optimizations implemented (2026-12-23)**:
+  - `Sidecar/server.py`: Added `mx.set_cache_limit` (`FREEFALL_MLX_CACHE_LIMIT_MB`, default `768 MB`), transferred ownership of `_session_cache` in `prepare_turn_cache` instead of cloning (avoids 3rd full KV copy), and capped `_session_cache` at `MAX_SESSION_CACHE_TOKENS = 4096`.
+  - `Freefall/App/AppState.swift`: Added 10-minute idle auto-unload timer, `DispatchSource.makeMemoryPressureSource` (`.warning`/`.critical`, 60 s cooldown), `markActivity()` hooks, and automatic model reload on `sendTextMessage(_:)` when unloaded.
+- **Product UX decisions locked in for next phase (2026-12-23)**:
+  - **Silent Mac-control mode (default)**: No spoken replies while executing multi-step Mac tasks; status pill/Orb shows concise step text (`Opening Safari…`, `Clicking Export…`, `Done`). Zero TTS GPU/RAM contention; can pause/unload TTS during active task loops.
+  - **Live Dictation Mode**: Triggered by intent (e.g., *"Open Notes and start typing whatever I say"*). Uses only `Nemotron 3.5 Streaming` STT → focused editor via Accessibility / Unicode `CGEvent` (LLM & TTS stay idle, zero screenshots).
+  - **Multi-layer exit from Dictation Mode** (ordered by reliability):
+    1. **Always-instant physical exits**: Double-`Esc` kill switch or clicking Stop on the Orb/pill.
+    2. **Wake-prefixed voice command** (checked on finalized phrases only, never mid-sentence): e.g. *"Freefall, stop typing"*, *"Freefall, stop dictating"*, *"Freefall, I'm done"* — strips the command phrase instead of typing it.
+    3. **Context-aware exit**: If the user closes/switches away from the target app (or focus leaves a text field) for >5 s, pause dictation with a subtle pill prompt rather than typing blindly into another app.
+    4. **Silence safety timeout**: Auto-exit dictation after e.g. 60 s of continuous silence (never leaves the mic open forever).
 
 ---
 
