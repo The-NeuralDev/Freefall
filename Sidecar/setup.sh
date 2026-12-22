@@ -8,6 +8,12 @@ READY_MARKER="${VENV_DIR}/.freefall_ready"
 
 export PATH="/opt/homebrew/bin:/usr/local/bin:${HOME}/.local/bin:${HOME}/.cargo/bin:${TOOLS_DIR}:/usr/bin:/bin:/usr/sbin:/sbin:${PATH:-}"
 
+ARCH="$(uname -m)"
+if [ "${ARCH}" != "arm64" ]; then
+  echo "ERROR: Freefall requires an Apple Silicon Mac (M1, M2, M3, or M4). Detected architecture: ${ARCH}."
+  exit 1
+fi
+
 python_version_ok() {
   local bin="$1"
   [ -x "${bin}" ] || return 1
@@ -61,8 +67,11 @@ bootstrap_uv() {
   local arch target_triple url tmp_dir tarball
   arch="$(uname -m)"
   case "${arch}" in
-    arm64)  target_triple="aarch64-apple-darwin" ;;
-    x86_64) target_triple="x86_64-apple-darwin" ;;
+    arm64) target_triple="aarch64-apple-darwin" ;;
+    x86_64)
+      echo "ERROR: Freefall requires an Apple Silicon Mac (M1, M2, M3, or M4)."
+      exit 1
+      ;;
     *)
       echo "ERROR: Unsupported CPU architecture: ${arch}"
       exit 1
