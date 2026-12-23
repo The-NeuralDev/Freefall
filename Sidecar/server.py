@@ -708,6 +708,7 @@ class ModelManager:
         system_prompt: Optional[str] = None,
         voice: Optional[str] = None,
         enable_tools: bool = True,
+        enable_mac_control: bool = False,
         stt_language: str = "en-US",
         stt_delay_ms: int = 320,
     ) -> None:
@@ -742,10 +743,14 @@ class ModelManager:
                 if enable_tools:
                     mcp_manager.wait_until_ready(timeout=10.0)
                 tokenizer = self.llm_tokenizer
-                tools = mcp_manager.tools_for_prompt() if enable_tools else []
+                base_tools = mcp_manager.tools_for_prompt() if enable_tools else []
+                mac_tools = MAC_CONTROL_TOOLS if enable_mac_control else []
+                tools = base_tools + mac_tools
                 sys_prompt = (system_prompt or DEFAULT_SYSTEM_PROMPT).strip()
                 if tools:
                     sys_prompt = sys_prompt + TOOL_SYSTEM_ADDENDUM
+                if mac_tools:
+                    sys_prompt = sys_prompt + MAC_CONTROL_SYSTEM_ADDENDUM
                 messages = [
                     {"role": "system", "content": sys_prompt},
                     {"role": "user", "content": "hi"},
@@ -789,7 +794,7 @@ class ModelManager:
                                 prompt=suffix_ids,
                                 prompt_cache=cloned,
                                 max_tokens=2,
-                                sampler=make_sampler(temp=0.55, top_p=0.92),
+                                sampler=make_sampler(temp=0.0 if mac_tools else 0.55, top_p=0.92),
                             ):
                                 pass
                 llm_ms = round((time.perf_counter() - t_llm) * 1000, 1)
@@ -829,6 +834,7 @@ class ModelManager:
         system_prompt: Optional[str] = None,
         voice: Optional[str] = None,
         enable_tools: bool = True,
+        enable_mac_control: bool = False,
         stt_language: str = "en-US",
         stt_delay_ms: int = 320,
     ) -> None:
@@ -880,6 +886,7 @@ class ModelManager:
                     system_prompt=system_prompt,
                     voice=voice,
                     enable_tools=enable_tools,
+                    enable_mac_control=enable_mac_control,
                     stt_language=stt_language,
                     stt_delay_ms=stt_delay_ms,
                 )
@@ -1587,6 +1594,7 @@ class ModeRequest(BaseModel):
     system_prompt: Optional[str] = None
     voice: Optional[str] = None
     enable_tools: bool = True
+    enable_mac_control: bool = False
     stt_language: str = "en-US"
     stt_delay_ms: int = 320
 
@@ -1627,6 +1635,7 @@ class TurnRequest(BaseModel):
     enable_tools: bool = True
     enable_mac_control: bool = False
     screen_context: Optional[str] = None
+    internal_warmup: bool = False
 
 
 class MacActionResultRequest(BaseModel):
@@ -1952,6 +1961,7 @@ async def switch_mode(req: ModeRequest) -> JSONResponse:
             system_prompt=req.system_prompt,
             voice=req.voice,
             enable_tools=req.enable_tools,
+            enable_mac_control=req.enable_mac_control,
             stt_language=req.stt_language,
             stt_delay_ms=req.stt_delay_ms,
         )
@@ -2010,7 +2020,10 @@ async def turn_smart(req: TurnRequest) -> StreamingResponse:
                     emit({"type": "status", "message": "Loading Smart Uncensored stack..."})
                     manager.load_smart()
 
+                is_internal_warmup = bool(req.internal_warmup)
                 user_text = (req.text or "").strip()
+                if is_internal_warmup and not user_text:
+                    user_text = "hello"
                 if not user_text:
                     if not req.audio_b64:
                         emit({"type": "error", "message": "No audio or text provided."})
@@ -2045,10 +2058,11 @@ async def turn_smart(req: TurnRequest) -> StreamingResponse:
                     sys_prompt = sys_prompt + MAC_CONTROL_SYSTEM_ADDENDUM
 
                 messages: List[Dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
-                with manager.lock:
-                    for past_turn in manager.turns[-MAX_HISTORY_TURNS:]:
-                        messages.extend(past_turn)
-                clean_screen_ctx = (req.screen_context or "").strip()
+                if not is_internal_warmup:
+                    with manager.lock:
+                        for past_turn in manager.turns[-MAX_HISTORY_TURNS:]:
+                            messages.extend(past_turn)
+                clean_screen_ctx = "" if is_internal_warmup else (req.screen_context or "").strip()
                 if clean_screen_ctx:
                     llm_user_content = (
                         "[Current Screen — live macOS Accessibility snapshot]\n"
@@ -2098,10 +2112,10 @@ async def turn_smart(req: TurnRequest) -> StreamingResponse:
                 visible_reply_parts: List[str] = []
                 got_token = False
                 got_audio = False
-                silent_mac_turn = False
+                silent_mac_turn = is_internal_warmup
                 # Low temperature keeps tool selection and URL/arg formatting accurate on follow-ups.
                 sampler = make_sampler(temp=0.0 if mac_tools else (0.55 if tools else req.temperature), top_p=0.92)
-                max_tool_rounds = 4 if mac_tools else (3 if tools else 1)
+                max_tool_rounds = 1 if is_internal_warmup else (4 if mac_tools else (3 if tools else 1))
 
                 for round_idx in range(max_tool_rounds):
                     if cancel_ev.is_set():
@@ -2158,19 +2172,21 @@ async def turn_smart(req: TurnRequest) -> StreamingResponse:
                             ttft_ms = round((time.perf_counter() - t0) * 1000, 1)
 
                         round_visible += visible
-                        emit({"type": "text_delta", "text": visible})
+                        if not is_internal_warmup:
+                            emit({"type": "text_delta", "text": visible})
 
-                        for clause in chunker.push(visible):
-                            if cancel_ev.is_set():
-                                break
-                            for sr, b64, emo in ([] if silent_mac_turn else _synthesize_speech(clause, req.voice, req.speed, cancel_ev)):
-                                if not got_audio:
-                                    got_audio = True
-                                    first_audio_ms = round((time.perf_counter() - t0) * 1000, 1)
-                                emit({"type": "audio_pcm", "sample_rate": sr, "pcm_b64": b64, "emotion": emo})
+                            for clause in chunker.push(visible):
+                                if cancel_ev.is_set():
+                                    break
+                                for sr, b64, emo in ([] if silent_mac_turn else _synthesize_speech(clause, req.voice, req.speed, cancel_ev)):
+                                    if not got_audio:
+                                        got_audio = True
+                                        first_audio_ms = round((time.perf_counter() - t0) * 1000, 1)
+                                    emit({"type": "audio_pcm", "sample_rate": sr, "pcm_b64": b64, "emotion": emo})
 
                     # Save incremental KV cache for immediate reuse in round_idx+1 or next turn
-                    if not cancel_ev.is_set() and turn_cache is not None and cache_key is not None:
+                    # (skip on internal warmup so the fake "hello" turn never pollutes session cache).
+                    if not is_internal_warmup and not cancel_ev.is_set() and turn_cache is not None and cache_key is not None:
                         manager.save_session_cache(cache_key, turn_cache, full_ids + emitted_tokens)
 
                     tail = stream_filter.flush()
@@ -2179,18 +2195,22 @@ async def turn_smart(req: TurnRequest) -> StreamingResponse:
                             got_token = True
                             ttft_ms = round((time.perf_counter() - t0) * 1000, 1)
                         round_visible += tail
-                        emit({"type": "text_delta", "text": tail})
-                        for clause in chunker.push(tail):
-                            if cancel_ev.is_set():
-                                break
-                            for sr, b64, emo in ([] if silent_mac_turn else _synthesize_speech(clause, req.voice, req.speed, cancel_ev)):
-                                if not got_audio:
-                                    got_audio = True
-                                    first_audio_ms = round((time.perf_counter() - t0) * 1000, 1)
-                                emit({"type": "audio_pcm", "sample_rate": sr, "pcm_b64": b64, "emotion": emo})
+                        if not is_internal_warmup:
+                            emit({"type": "text_delta", "text": tail})
+                            for clause in chunker.push(tail):
+                                if cancel_ev.is_set():
+                                    break
+                                for sr, b64, emo in ([] if silent_mac_turn else _synthesize_speech(clause, req.voice, req.speed, cancel_ev)):
+                                    if not got_audio:
+                                        got_audio = True
+                                        first_audio_ms = round((time.perf_counter() - t0) * 1000, 1)
+                                    emit({"type": "audio_pcm", "sample_rate": sr, "pcm_b64": b64, "emotion": emo})
 
                     if round_visible.strip():
                         visible_reply_parts.append(round_visible.strip())
+
+                    if is_internal_warmup:
+                        break
 
                     calls = extract_tool_calls(round_raw) if (tools and not cancel_ev.is_set()) else []
                     if mac_tools and not calls and not cancel_ev.is_set():
@@ -2307,7 +2327,7 @@ async def turn_smart(req: TurnRequest) -> StreamingResponse:
                         current_turn_msgs.append(asst_call_msg)
                         current_turn_msgs.extend(tool_result_msgs)
 
-                if not cancel_ev.is_set():
+                if not cancel_ev.is_set() and not is_internal_warmup:
                     for clause in chunker.flush():
                         if cancel_ev.is_set():
                             break
@@ -2326,8 +2346,9 @@ async def turn_smart(req: TurnRequest) -> StreamingResponse:
                                 manager.turns = manager.turns[-MAX_HISTORY_TURNS:]
 
                 total_ms = round((time.perf_counter() - t0) * 1000, 1)
+                tag = "warmup-hello" if is_internal_warmup else "turn"
                 sys.stderr.write(
-                    f"[turn] cache={manager.last_cache_info} stt={stt_ms:.1f}ms "
+                    f"[{tag}] cache={manager.last_cache_info} stt={stt_ms:.1f}ms "
                     f"ttft={ttft_ms:.1f}ms first_audio={first_audio_ms:.1f}ms total={total_ms:.1f}ms\n"
                 )
                 sys.stderr.flush()

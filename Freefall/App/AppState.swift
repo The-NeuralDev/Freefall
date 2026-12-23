@@ -286,15 +286,26 @@ final class AppState {
         onboardingStep = .ready
     }
 
-    func showOrb() {
+    func showOrb(animated: Bool = true) {
         guard !neverShowFloatingOrb else { return }
         isOrbVisible = true
-        orbPanel.show(appState: self)
+        orbPanel.show(appState: self, animated: animated)
     }
 
     func hideOrb() {
         isOrbVisible = false
         orbPanel.hide()
+    }
+
+    func minimizeMainWindow() {
+        for window in NSApp.windows {
+            if orbPanel.owns(window) { continue }
+            if window is NSPanel { continue }
+            if !window.isVisible || window.isMiniaturized { continue }
+            if !window.styleMask.contains(.miniaturizable) { continue }
+            window.miniaturize(nil)
+            break
+        }
     }
 
     func toggleOrbVisibility() {
@@ -339,13 +350,27 @@ final class AppState {
                 await voice.ensureModelsLoaded()
                 markActivity()
                 guard voice.sidecar.lastHealth?.ready == true else {
+                    isLoadingMode = false
                     orbState = .error
                     return
                 }
             }
+            // Wait for a silent, hidden "hello" warmup turn so the exact system+tools
+            // KV prefix cache and Metal decode kernels are hot before minimizing & dropping the orb.
+            isLoadingMode = true
+            orbState = .thinking
+            await voice.sendInternalWarmupHello()
+            markActivity()
+            isLoadingMode = false
+
+            guard !Task.isCancelled, !isSessionActive, voice.sidecar.lastHealth?.ready == true else {
+                return
+            }
+
             isSessionActive = true
             isMuted = false
-            showOrb()
+            minimizeMainWindow()
+            showOrb(animated: true)
             await voice.startSession()
         }
     }

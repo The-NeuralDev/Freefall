@@ -169,6 +169,7 @@ final class VoiceController {
             }
         }
 
+        appState.refreshAccessibilityAuthorization()
         let payload: [String: Any] = [
             "llm_model": appState.selectedLLMModel,
             "tts_model": appState.selectedTTSModel,
@@ -176,6 +177,7 @@ final class VoiceController {
             "system_prompt": appState.systemPrompt,
             "voice": appState.activeVoiceID,
             "enable_tools": appState.mcpToolsEnabled,
+            "enable_mac_control": appState.accessibilityAuthorized,
             "stt_language": appState.selectedSTTLanguage,
             "stt_delay_ms": appState.selectedSTTDelayMs
         ]
@@ -221,6 +223,64 @@ final class VoiceController {
             appState.statusMessage = error.localizedDescription
             appState.orbState = .error
             sidecar.appendLog("ERROR: \(error.localizedDescription)")
+        }
+    }
+
+    /// Sends a silent, hidden "hello" turn to warm up the exact system+tools KV prefix cache
+    /// and Metal decode kernels before minimizing the main window and dropping the orb in.
+    func sendInternalWarmupHello() async {
+        guard let appState, sidecar.lastHealth?.ready == true, !Task.isCancelled else { return }
+        appState.refreshAccessibilityAuthorization()
+
+        let requestID = "warmup-\(UUID().uuidString)"
+        let payload: [String: Any] = [
+            "request_id": requestID,
+            "text": "hello",
+            "voice": appState.activeVoiceID,
+            "speed": Double(appState.speechSpeed),
+            "stt_language": appState.selectedSTTLanguage,
+            "stt_delay_ms": appState.selectedSTTDelayMs,
+            "system_prompt": appState.systemPrompt,
+            "max_tokens": 16,
+            "enable_tools": appState.mcpToolsEnabled,
+            "enable_mac_control": appState.accessibilityAuthorized,
+            "internal_warmup": true
+        ]
+
+        guard let body = try? JSONSerialization.data(withJSONObject: payload),
+              let req = sidecar.authorizedRequest(path: "/v1/turn/smart", method: "POST", body: body, timeout: 25) else {
+            return
+        }
+
+        let started = ContinuousClock.now
+        sidecar.appendLog("Internal hello warmup started…")
+
+        do {
+            let (bytes, response) = try await URLSession.shared.bytes(for: req)
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+                sidecar.appendLog("Internal hello warmup skipped (HTTP error).")
+                return
+            }
+
+            for try await line in bytes.lines {
+                guard !Task.isCancelled else { break }
+                guard line.hasPrefix("data: ") else { continue }
+                let jsonStr = String(line.dropFirst(6))
+                guard let data = jsonStr.data(using: .utf8),
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let type = obj["type"] as? String else {
+                    continue
+                }
+                if type == "done" {
+                    break
+                }
+            }
+
+            let elapsed = ContinuousClock.now - started
+            let ms = Int(Double(elapsed.components.seconds) * 1000.0 + Double(elapsed.components.attoseconds) / 1e15)
+            sidecar.appendLog("Internal hello warmup complete (\(ms) ms).")
+        } catch {
+            sidecar.appendLog("Internal hello warmup skipped: \(error.localizedDescription)")
         }
     }
 
