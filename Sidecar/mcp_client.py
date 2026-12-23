@@ -14,6 +14,7 @@ Also provides:
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import queue
@@ -514,6 +515,62 @@ def extract_tool_calls(text: str) -> List[Dict[str, Any]]:
                     "arguments": raw_args if isinstance(raw_args, dict) else {},
                 }
             )
+    if calls:
+        return calls
+
+    # 3) Safety-net fallback: bare Gemma 4 `mac_name{arg:<|"|>val<|"|>}` without delimiters
+    for line in text.splitlines():
+        candidate = line.strip().strip("`")
+        m = re.match(r"^(?:call:)?(mac_[a-z_]+)(\{.*\})$", candidate)
+        if not m:
+            continue
+        try:
+            from mlx_lm.tool_parsers import gemma4 as _g4_parser
+            parsed = _g4_parser.parse_tool_call(f"call:{m.group(1)}{m.group(2)}")
+            items = parsed if isinstance(parsed, list) else [parsed]
+            for obj in items:
+                if isinstance(obj, dict) and obj.get("name"):
+                    raw_args = obj.get("arguments")
+                    calls.append(
+                        {
+                            "name": str(obj["name"]).strip(),
+                            "arguments": raw_args if isinstance(raw_args, dict) else {},
+                        }
+                    )
+        except Exception:
+            continue
+    if calls:
+        return calls
+
+    # 4) Safety-net fallback: if Gemma occasionally emits a bare `mac_*(...)` call as plain text
+    #    (without <|tool_call>...<tool_call|> delimiters), parse it safely via AST (no eval).
+    for line in text.splitlines():
+        candidate = line.strip().strip("`")
+        if not re.match(r"^mac_[a-z_]+\s*\(.*\)$", candidate):
+            continue
+        try:
+            expr = ast.parse(candidate, mode="eval").body
+        except SyntaxError:
+            continue
+        if not isinstance(expr, ast.Call) or not isinstance(expr.func, ast.Name):
+            continue
+        fname = expr.func.id
+        if not fname.startswith("mac_"):
+            continue
+        args: Dict[str, Any] = {}
+        valid = True
+        for kw in expr.keywords:
+            if kw.arg is None:
+                valid = False
+                break
+            try:
+                args[kw.arg] = ast.literal_eval(kw.value)
+            except Exception:
+                valid = False
+                break
+        if valid and not expr.args:
+            calls.append({"name": fname, "arguments": args})
+
     return calls
 
 

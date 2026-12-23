@@ -4,16 +4,22 @@ import SwiftUI
 struct DiagnosticsView: View {
     @Bindable var appState: AppState
     @State private var copiedLogs = false
+    @State private var copiedAX = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
             header
             performanceStrip
+            macControlSection
             logsSection
                 .frame(maxHeight: .infinity)
         }
         .padding(28)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .onAppear {
+            appState.refreshAccessibilityAuthorizationAsync()
+            appState.startPermissionWatcherIfNeeded()
+        }
     }
 
     // MARK: - Header
@@ -61,6 +67,171 @@ struct DiagnosticsView: View {
                 )
             }
         }
+    }
+
+    // MARK: - Mac Control (Accessibility)
+
+    private var macControlSection: some View {
+        let trusted = appState.accessibilityAuthorized
+        let canType = appState.postEventsAuthorized
+        let snapshot = appState.lastAXSnapshot
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                sectionEyebrow("Mac Control")
+                Spacer()
+
+                if trusted && canType {
+                    Button("Inspect Last App") {
+                        appState.inspectLastExternalAppAX()
+                    }
+                    .buttonStyle(StudioButtonStyle(variant: .secondary, compact: true))
+
+                    Button("Settings") {
+                        AccessibilityPermissions.openSystemSettings()
+                    }
+                    .buttonStyle(StudioButtonStyle(variant: .ghost, compact: true))
+                } else {
+                    Button(trusted ? "Open Settings" : "Grant Access") {
+                        appState.requestAccessibilityAccess()
+                    }
+                    .buttonStyle(StudioButtonStyle(variant: .primary, compact: true))
+                }
+            }
+
+            HStack(spacing: 8) {
+                macStatusChip(
+                    label: trusted ? "AX Granted" : "Needs AX",
+                    dotColor: trusted ? FreefallTheme.live : FreefallTheme.warning,
+                    active: trusted
+                )
+                macStatusChip(
+                    label: canType ? "Typing Ready" : "Typing Blocked",
+                    dotColor: canType ? FreefallTheme.live : FreefallTheme.critical,
+                    active: canType
+                )
+                macShortcutChip(
+                    keys: "⌃Space",
+                    label: "Toggle",
+                    dotColor: nil
+                )
+                macShortcutChip(
+                    keys: "Esc Esc",
+                    label: appState.isKillSwitchRunning ? "Kill Switch Active" : "Kill Switch Off",
+                    dotColor: appState.isKillSwitchRunning ? FreefallTheme.live : FreefallTheme.warning
+                )
+                Spacer(minLength: 0)
+            }
+
+            if let snapshot {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text(String(format: "%@ · %d nodes · %.1f ms%@", snapshot.appName, snapshot.nodes.count, snapshot.durationMs, snapshot.truncated ? " (truncated)" : ""))
+                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                            .foregroundStyle(FreefallTheme.textSecondary)
+                        Spacer()
+                        Button(copiedAX ? "Copied" : "Copy") {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(snapshot.compactTree, forType: .string)
+                            copiedAX = true
+                            Task { @MainActor in
+                                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                                copiedAX = false
+                            }
+                        }
+                        .buttonStyle(StudioButtonStyle(variant: .ghost, compact: true))
+                    }
+
+                    ScrollView {
+                        Text(snapshot.compactTree)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(FreefallTheme.textSecondary)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(10)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: 130)
+                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.black.opacity(0.45)))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(FreefallTheme.border, lineWidth: 1))
+                }
+            } else {
+                Text(
+                    trusted && canType
+                        ? "Switch to any app (e.g. Notes or Safari), come back, and click Inspect Last App to preview its native Accessibility tree."
+                        : (trusted
+                            ? "AX reading/clicking works, but macOS hasn't granted Post Event (typing) to this running build yet. In Privacy & Security → \(AccessibilityPermissions.settingsPaneName), ensure this Freefall build is allowed — status updates automatically."
+                            : "Optional for voice-only chat. Enable \(AccessibilityPermissions.settingsPaneName) so Freefall can read controls, type, use double-Esc stop, and control apps without screenshots.")
+                )
+                .font(.system(size: 11.5))
+                .foregroundStyle(FreefallTheme.textTertiary)
+            }
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .studioCard(cornerRadius: 14)
+    }
+
+    private func macStatusChip(label: String, dotColor: Color, active: Bool) -> some View {
+        HStack(spacing: 6) {
+            Circle()
+                .fill(dotColor)
+                .frame(width: 6, height: 6)
+            Text(label)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(active ? FreefallTheme.textPrimary.opacity(0.9) : dotColor)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .fixedSize(horizontal: true, vertical: false)
+        .background(
+            Capsule()
+                .fill(active ? Color.white.opacity(0.05) : dotColor.opacity(0.08))
+        )
+        .overlay(
+            Capsule()
+                .strokeBorder(active ? FreefallTheme.border : dotColor.opacity(0.28), lineWidth: 1)
+        )
+    }
+
+    private func macShortcutChip(keys: String, label: String, dotColor: Color?) -> some View {
+        HStack(spacing: 6) {
+            Text(keys)
+                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                .foregroundStyle(FreefallTheme.textPrimary.opacity(0.88))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .fill(Color.white.opacity(0.09))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.10), lineWidth: 1)
+                )
+
+            if let dotColor {
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 5, height: 5)
+            }
+
+            Text(label)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(FreefallTheme.textSecondary)
+                .lineLimit(1)
+        }
+        .padding(.leading, 5)
+        .padding(.trailing, 10)
+        .padding(.vertical, 3.5)
+        .fixedSize(horizontal: true, vertical: false)
+        .background(
+            Capsule()
+                .fill(Color.white.opacity(0.035))
+        )
+        .overlay(
+            Capsule()
+                .strokeBorder(FreefallTheme.border, lineWidth: 1)
+        )
     }
 
     // MARK: - Engine Logs

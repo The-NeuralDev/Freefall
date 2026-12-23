@@ -135,6 +135,247 @@ TOOL_SYSTEM_ADDENDUM = (
     "without reading URLs aloud."
 )
 
+MAC_CONTROL_SYSTEM_ADDENDUM = (
+    "\n\nMAC CONTROL EXECUTION RULE (HIGHEST PRIORITY):\n"
+    "You have real macOS control tools connected to the user's Mac. "
+    "When the user asks you to DO any action on the Mac — even politely ('can you', 'can u', 'could you', 'please', 'give the title as', 'type', 'again', 'play the video about ...', 'open the top right one') — "
+    "your response MUST start directly with a real tool call block. "
+    "NEVER reply with promises like 'I'll open...', 'I'll scroll...', 'I'll type...', 'I'll title...', or 'I'll play...' without calling the tool first. "
+    "If you want to confirm, ONLY confirm AFTER the tool result comes back, in 2 to 5 words.\n"
+    "Rules:\n"
+    "- Open/focus an app (Mail, Notes, Safari, Finder, etc.) -> call mac_open_app.\n"
+    "- Open a URL or search inside YouTube/Google -> call mac_open_url with new_tab=false by default (true only if explicitly asked for a new tab). Use https://www.youtube.com/results?search_query=<q> for YouTube search and https://www.google.com/search?q=<q> for Google search.\n"
+    "- Play/open a specific video shown in [Current Screen] -> call mac_open_search_result with the matching 1-based index (new_tab=false), OR call mac_open_url with https://www.youtube.com/watch?v=<id>. Use position tags like [top-right], [top-left], [middle-right], [bottom-left] to resolve spatial requests.\n"
+    "- Pause, play, resume, mute, unmute, fullscreen, rewind, forward, next video, captions, volume -> call mac_media_control.\n"
+    "- Minimize, hide, quit, close window/tab, next/prev tab, back, forward -> call mac_window_control.\n"
+    "- Scroll down/up/top/bottom (or 'a bit more') -> call mac_scroll with direction and amount (small/medium/large), inferring the previous scroll direction.\n"
+    "- Type text, write a story, or give/set a title/heading in the active app (like Notes) -> call mac_type_text with the exact text (and press_return=true when setting a title in Notes so cursor moves cleanly to the body). NEVER invoke mac_start_dictation unless the user explicitly asks to transcribe what they speak next.\n"
+    "- Press a shortcut -> call mac_press_shortcut.\n"
+    "- Click a visible button or element -> call mac_click_element.\n"
+    "- Use the [Current Screen] block to understand what is on screen right now (app, window, URL, focused element, selected text, scroll %, visible videos with positions/IDs, buttons). Only answer in plain text without a tool call when the user is asking a pure question (like 'what's on my screen?' or 'can you see the video?').\n"
+    "- If a mac_* tool returns an error, tell the user the exact error honestly."
+)
+
+MAC_CONTROL_TOOLS: List[Dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "mac_open_app",
+            "description": "Open or bring to front a macOS application by name (e.g. Notes, Safari, Finder, Mail, Calculator).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "app_name": {"type": "string", "description": "Application name to open or focus."}
+                },
+                "required": ["app_name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "mac_press_shortcut",
+            "description": "Press a keyboard shortcut in the frontmost app (or in app_name after focusing it). Examples: cmd+t (new tab), cmd+w (close tab), cmd+n (new note/window), cmd+r (reload), cmd+l (address bar), cmd+f (find), return, escape.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "keys": {"type": "string", "description": "Shortcut string like 'cmd+t', 'cmd+n', 'cmd+shift+n', 'return'."},
+                    "app_name": {"type": "string", "description": "Optional app to focus before pressing the shortcut."},
+                },
+                "required": ["keys"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "mac_type_text",
+            "description": "Type literal text into the focused field of the frontmost app (or app_name after focusing it).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string", "description": "Text to type."},
+                    "app_name": {"type": "string", "description": "Optional app to focus first."},
+                    "press_return": {"type": "boolean", "description": "Optional: press Return after typing."},
+                },
+                "required": ["text"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "mac_open_url",
+            "description": "Navigate to a website URL in the current browser tab by default (set new_tab=true only if the user explicitly asks for a new tab).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "URL or domain to open (e.g. youtube.com or https://github.com)."},
+                    "app_name": {"type": "string", "description": "Optional browser name, e.g. Safari or Chrome."},
+                    "new_tab": {"type": "boolean", "description": "Optional: true only if the user explicitly asks to open in a new tab. Defaults to false (reuse current tab)."},
+                },
+                "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "mac_open_search_result",
+            "description": "Open and play the Nth (1-based) YouTube video link currently shown in browser search results (reuses the current tab by default).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "index": {"type": "integer", "description": "1-based index of the video to play (1 = first video, 2 = second, etc.)."},
+                    "new_tab": {"type": "boolean", "description": "Optional: true only if user explicitly requests a new tab. Defaults to false."},
+                },
+                "required": ["index"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "mac_scroll",
+            "description": "Scroll the active app or webpage up, down, to top, or to bottom.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "direction": {"type": "string", "description": "One of: down, up, top, bottom."},
+                    "amount": {"type": "string", "description": "Optional scroll size: small, medium, or large."},
+                    "app_name": {"type": "string", "description": "Optional app name to focus before scrolling."},
+                },
+                "required": ["direction"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "mac_media_control",
+            "description": "Control video or audio playback in YouTube/Safari/browsers or media apps (Music, Spotify). Supports pause, play, toggle, mute, unmute, fullscreen, exit_fullscreen, forward (+10s), backward (-10s), next, previous, captions, volume_up, volume_down.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "description": "One of: pause, play, toggle, mute, unmute, fullscreen, exit_fullscreen, forward, backward, next, previous, captions, volume_up, volume_down.",
+                    },
+                    "app_name": {"type": "string", "description": "Optional app name (e.g. Safari, Chrome, Spotify, Music)."},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "mac_window_control",
+            "description": "Manage windows, apps, browser tabs, and history: minimize, hide, quit, close_window, close_tab, new_tab, reload, fullscreen, next_tab, prev_tab, back, forward.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "description": "One of: minimize, hide, quit, close_window, close_tab, new_tab, reload, fullscreen, next_tab, prev_tab, back, forward.",
+                    },
+                    "app_name": {"type": "string", "description": "Optional app name (e.g. Safari, Notes, Finder)."},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "mac_get_screen_elements",
+            "description": "Inspect the native macOS Accessibility tree of the frontmost (or last active) app to find clickable buttons, fields, links, and menus. Fast and uses zero screenshots.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "app_name": {"type": "string", "description": "Optional app name to focus before inspecting."}
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "mac_click_element",
+            "description": "Click a UI element in the current app via macOS Accessibility using its element_id from mac_get_screen_elements or a button/link label.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "element_id": {"type": "string", "description": "Element ID such as 'e12' from mac_get_screen_elements."},
+                    "label": {"type": "string", "description": "Visible title or label of the button, link, or menu item to click."},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "mac_start_dictation",
+            "description": "Enter silent live dictation mode so everything the user says next is typed straight into the target app without LLM replies.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "app_name": {"type": "string", "description": "Optional app to open/focus before dictating (e.g. Notes)."},
+                    "create_new": {"type": "boolean", "description": "Optional: press Cmd+N first to create a new note/document."},
+                },
+            },
+        },
+    },
+]
+
+MAC_CONTROL_TOOL_NAMES = {t["function"]["name"] for t in MAC_CONTROL_TOOLS}
+
+
+class MacActionBridge:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._pending: Dict[str, Dict[str, Any]] = {}
+
+    def register(self, call_id: str) -> None:
+        with self._lock:
+            self._pending[call_id] = {"event": threading.Event(), "result": "", "is_error": False}
+
+    def resolve(self, call_id: str, result_text: str, is_error: bool = False) -> bool:
+        with self._lock:
+            entry = self._pending.get(call_id)
+            if entry is None:
+                return False
+            entry["result"] = result_text
+            entry["is_error"] = is_error
+            entry["event"].set()
+            return True
+
+    def wait(self, call_id: str, cancel_ev: threading.Event, timeout: float = 15.0) -> tuple[str, bool]:
+        deadline = time.perf_counter() + timeout
+        while True:
+            with self._lock:
+                entry = self._pending.get(call_id)
+                if entry is None:
+                    return ("Action cancelled.", True)
+                ev = entry["event"]
+            if ev.wait(timeout=0.05):
+                with self._lock:
+                    done = self._pending.pop(call_id, None)
+                if done is None:
+                    return ("Action cancelled.", True)
+                return (str(done["result"]), bool(done["is_error"]))
+            if cancel_ev.is_set():
+                with self._lock:
+                    self._pending.pop(call_id, None)
+                return ("Action cancelled.", True)
+            if time.perf_counter() >= deadline:
+                with self._lock:
+                    self._pending.pop(call_id, None)
+                return ("Timed out waiting for macOS action.", True)
+
+
+mac_bridge = MacActionBridge()
+
 MAX_HISTORY_TURNS = 8
 MLX_CACHE_LIMIT_BYTES = int(os.environ.get("FREEFALL_MLX_CACHE_LIMIT_MB", "768")) * 1024 * 1024
 MAX_SESSION_CACHE_TOKENS = int(os.environ.get("FREEFALL_MAX_SESSION_CACHE_TOKENS", "4096"))
@@ -1384,6 +1625,13 @@ class TurnRequest(BaseModel):
     temperature: float = 0.7
     max_tokens: int = 240
     enable_tools: bool = True
+    enable_mac_control: bool = False
+    screen_context: Optional[str] = None
+
+
+class MacActionResultRequest(BaseModel):
+    result: str = ""
+    is_error: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -1545,6 +1793,12 @@ async def unload_models() -> Dict[str, Any]:
 def reset() -> Dict[str, Any]:
     manager.reset_history()
     return {"ok": True}
+
+
+@app.post("/v1/mac/result/{call_id}", dependencies=[Depends(require_auth)])
+def mac_action_result(call_id: str, req: MacActionResultRequest) -> Dict[str, Any]:
+    ok = mac_bridge.resolve(call_id, req.result, req.is_error)
+    return {"ok": ok, "call_id": call_id}
 
 
 @app.post("/v1/cancel/{request_id}", dependencies=[Depends(require_auth)])
@@ -1781,19 +2035,36 @@ async def turn_smart(req: TurnRequest) -> StreamingResponse:
                     return
 
                 tokenizer = manager.llm_tokenizer
-                tools = mcp_manager.tools_for_prompt() if req.enable_tools else []
+                base_tools = mcp_manager.tools_for_prompt() if req.enable_tools else []
+                mac_tools = MAC_CONTROL_TOOLS if req.enable_mac_control else []
+                tools = base_tools + mac_tools
                 sys_prompt = (req.system_prompt or DEFAULT_SYSTEM_PROMPT).strip()
                 if tools:
                     sys_prompt = sys_prompt + TOOL_SYSTEM_ADDENDUM
+                if mac_tools:
+                    sys_prompt = sys_prompt + MAC_CONTROL_SYSTEM_ADDENDUM
 
                 messages: List[Dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
                 with manager.lock:
                     for past_turn in manager.turns[-MAX_HISTORY_TURNS:]:
                         messages.extend(past_turn)
-                user_msg: Dict[str, Any] = {"role": "user", "content": user_text}
-                messages.append(user_msg)
+                clean_screen_ctx = (req.screen_context or "").strip()
+                if clean_screen_ctx:
+                    llm_user_content = (
+                        "[Current Screen — live macOS Accessibility snapshot]\n"
+                        f"{clean_screen_ctx}\n\n"
+                        f"User request: {user_text}"
+                    )
+                    sys.stderr.write(f"[screen] attached {len(clean_screen_ctx)} chars to turn\n")
+                    sys.stderr.flush()
+                else:
+                    llm_user_content = user_text
+                history_user_msg: Dict[str, Any] = {"role": "user", "content": user_text}
+                llm_user_msg: Dict[str, Any] = {"role": "user", "content": llm_user_content}
+                messages.append(llm_user_msg)
                 turn_messages: List[Dict[str, Any]] = list(messages)
-                current_turn_msgs: List[Dict[str, Any]] = [user_msg]
+                # Store clean user_text (no stale screen snapshot) in conversation history.
+                current_turn_msgs: List[Dict[str, Any]] = [history_user_msg]
 
                 from mlx_lm import stream_generate
                 from mlx_lm.sample_utils import make_sampler
@@ -1827,10 +2098,10 @@ async def turn_smart(req: TurnRequest) -> StreamingResponse:
                 visible_reply_parts: List[str] = []
                 got_token = False
                 got_audio = False
-                # Greedy decoding keeps Qwen3.5 tool triggering deterministic on multi-turn follow-ups.
-                # Mild sampling keeps replies warm and human while keeping Qwen3.5 tool calls reliable.
-                sampler = make_sampler(temp=0.55 if tools else req.temperature, top_p=0.92)
-                max_tool_rounds = 3 if tools else 1
+                silent_mac_turn = False
+                # Low temperature keeps tool selection and URL/arg formatting accurate on follow-ups.
+                sampler = make_sampler(temp=0.0 if mac_tools else (0.55 if tools else req.temperature), top_p=0.92)
+                max_tool_rounds = 4 if mac_tools else (3 if tools else 1)
 
                 for round_idx in range(max_tool_rounds):
                     if cancel_ev.is_set():
@@ -1892,7 +2163,7 @@ async def turn_smart(req: TurnRequest) -> StreamingResponse:
                         for clause in chunker.push(visible):
                             if cancel_ev.is_set():
                                 break
-                            for sr, b64, emo in _synthesize_speech(clause, req.voice, req.speed, cancel_ev):
+                            for sr, b64, emo in ([] if silent_mac_turn else _synthesize_speech(clause, req.voice, req.speed, cancel_ev)):
                                 if not got_audio:
                                     got_audio = True
                                     first_audio_ms = round((time.perf_counter() - t0) * 1000, 1)
@@ -1912,7 +2183,7 @@ async def turn_smart(req: TurnRequest) -> StreamingResponse:
                         for clause in chunker.push(tail):
                             if cancel_ev.is_set():
                                 break
-                            for sr, b64, emo in _synthesize_speech(clause, req.voice, req.speed, cancel_ev):
+                            for sr, b64, emo in ([] if silent_mac_turn else _synthesize_speech(clause, req.voice, req.speed, cancel_ev)):
                                 if not got_audio:
                                     got_audio = True
                                     first_audio_ms = round((time.perf_counter() - t0) * 1000, 1)
@@ -1922,6 +2193,36 @@ async def turn_smart(req: TurnRequest) -> StreamingResponse:
                         visible_reply_parts.append(round_visible.strip())
 
                     calls = extract_tool_calls(round_raw) if (tools and not cancel_ev.is_set()) else []
+                    if mac_tools and not calls and not cancel_ev.is_set():
+                        if "<tool_call" in round_raw or "call:mac_" in round_raw or "mac_" in round_raw:
+                            sys.stderr.write(
+                                f"[mac] WARNING unparsed tool-like output (round {round_idx}): {round_raw[:300]!r}\n"
+                            )
+                            sys.stderr.flush()
+                        # 1-shot anti-promise guard: if Gemma narrated an action promise without a tool call, nudge once.
+                        stripped_vis = round_visible.strip()
+                        if (
+                            round_idx == 0
+                            and "?" not in stripped_vis
+                            and re.match(
+                                r"^(?:sure[,!\s]+|okay[,!\s]+|ok[,!\s]+)?i(?:'ll| will| am going to)\s+"
+                                r"(?:open|launch|focus|switch|scroll|type|write|title|name|play|pause|resume|"
+                                r"mute|unmute|minimize|hide|quit|close|click|go |navigate|search|create|press|skip|rewind)\b",
+                                stripped_vis,
+                                flags=re.IGNORECASE,
+                            )
+                        ):
+                            sys.stderr.write(f"[mac] anti-promise retry triggered for: {stripped_vis[:120]!r}\n")
+                            sys.stderr.flush()
+                            turn_messages.append({"role": "assistant", "content": stripped_vis})
+                            turn_messages.append(
+                                {
+                                    "role": "user",
+                                    "content": "You promised an action without emitting a tool call. Do not talk — emit the structured tool call now.",
+                                }
+                            )
+                            visible_reply_parts.clear()
+                            continue
                     if not calls or round_idx >= max_tool_rounds - 1:
                         break
 
@@ -1929,7 +2230,7 @@ async def turn_smart(req: TurnRequest) -> StreamingResponse:
                     for clause in chunker.flush():
                         if cancel_ev.is_set():
                             break
-                        for sr, b64, emo in _synthesize_speech(clause, req.voice, req.speed, cancel_ev):
+                        for sr, b64, emo in ([] if silent_mac_turn else _synthesize_speech(clause, req.voice, req.speed, cancel_ev)):
                             if not got_audio:
                                 got_audio = True
                                 first_audio_ms = round((time.perf_counter() - t0) * 1000, 1)
@@ -1944,7 +2245,8 @@ async def turn_smart(req: TurnRequest) -> StreamingResponse:
                         cname = call["name"]
                         cargs = call.get("arguments") or {}
                         call_id = f"{req.request_id}-r{round_idx}-{call_idx}"
-                        server_name = mcp_manager.server_for_tool(cname)
+                        is_mac_tool = cname in MAC_CONTROL_TOOL_NAMES
+                        server_name = "mac-control" if is_mac_tool else mcp_manager.server_for_tool(cname)
 
                         emit(
                             {
@@ -1956,7 +2258,29 @@ async def turn_smart(req: TurnRequest) -> StreamingResponse:
                             }
                         )
 
-                        srv, result_text, is_error, dur_ms = mcp_manager.call_tool(cname, cargs)
+                        if is_mac_tool:
+                            silent_mac_turn = True
+                            t_mac = time.perf_counter()
+                            mac_bridge.register(call_id)
+                            sys.stderr.write(f"[mac] dispatch {cname} args={cargs} call_id={call_id}\n")
+                            sys.stderr.flush()
+                            emit(
+                                {
+                                    "type": "mac_action",
+                                    "id": call_id,
+                                    "name": cname,
+                                    "arguments": cargs,
+                                }
+                            )
+                            result_text, is_error = mac_bridge.wait(call_id, cancel_ev, timeout=15.0)
+                            dur_ms = round((time.perf_counter() - t_mac) * 1000, 1)
+                            sys.stderr.write(
+                                f"[mac] result {cname} ok={not is_error} {dur_ms:.1f}ms: {result_text[:120]}\n"
+                            )
+                            sys.stderr.flush()
+                            srv = "mac-control"
+                        else:
+                            srv, result_text, is_error, dur_ms = mcp_manager.call_tool(cname, cargs)
                         emit(
                             {
                                 "type": "tool_result",
@@ -1987,7 +2311,7 @@ async def turn_smart(req: TurnRequest) -> StreamingResponse:
                     for clause in chunker.flush():
                         if cancel_ev.is_set():
                             break
-                        for sr, b64, emo in _synthesize_speech(clause, req.voice, req.speed, cancel_ev):
+                        for sr, b64, emo in ([] if silent_mac_turn else _synthesize_speech(clause, req.voice, req.speed, cancel_ev)):
                             if not got_audio:
                                 got_audio = True
                                 first_audio_ms = round((time.perf_counter() - t0) * 1000, 1)

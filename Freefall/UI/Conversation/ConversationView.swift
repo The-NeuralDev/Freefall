@@ -623,7 +623,10 @@ struct ConversationView: View {
     }
 
     private var statusTitle: String {
-        switch appState.orbState {
+        if appState.dictation.isActive {
+            return appState.dictation.statusLabel
+        }
+        return switch appState.orbState {
         case .idle: "Ready"
         case .listening: "Listening"
         case .thinking: "Thinking"

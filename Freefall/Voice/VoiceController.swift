@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 
 /// Coordinates full-duplex AudioEngine (AEC + VAD + barge-in) with the local MLX Sidecar
@@ -10,7 +11,7 @@ final class VoiceController {
 
     private var activeTurnTask: Task<Void, Never>?
     private var activeRequestID: String?
-    private var isGenerating = false
+    private(set) var isGenerating = false
 
     // Live Nemotron streaming STT state
     private var streamID: String?
@@ -234,6 +235,10 @@ final class VoiceController {
         }
 
         cancelActiveTurn()
+        if appState.handleMacControlUtterance(trimmed, isVoice: false) {
+            appState.messages.append(ChatMessage(role: .user, text: trimmed))
+            return
+        }
         appState.messages.append(ChatMessage(role: .user, text: trimmed))
         startTurn(audioB64: nil, text: trimmed, isVoice: false)
     }
@@ -414,8 +419,11 @@ final class VoiceController {
         guard !finalText.isEmpty, let appState, appState.isSessionActive, !appState.isMuted else { return }
         cancelActiveTurn()
         sidecar.appendLog("Nemotron stream finalized (\(Int(round(flushMs))) ms flush): \(finalText)")
-        appState.messages.append(ChatMessage(role: .user, text: finalText))
         appState.metrics.sttMs = flushMs
+        if appState.handleMacControlUtterance(finalText, isVoice: true) {
+            return
+        }
+        appState.messages.append(ChatMessage(role: .user, text: finalText))
         startTurn(audioB64: nil, text: finalText, isVoice: true, precomputedSttMs: flushMs)
     }
 
@@ -488,6 +496,21 @@ final class VoiceController {
                 await self.sidecar.start()
             }
 
+            appState.refreshAccessibilityAuthorization()
+            var screenContext: String?
+            if appState.accessibilityAuthorized {
+                let snap = await appState.axSnapshot.captureScreenContextAsync()
+                screenContext = snap.context
+                if let ctx = snap.context {
+                    self.sidecar.appendLog(
+                        String(format: "Screen context: %@ (%d chars, %.0f ms)", snap.appName, ctx.count, snap.durationMs)
+                    )
+                }
+            }
+            self.sidecar.appendLog(
+                "Turn start: tools=\(appState.mcpToolsEnabled) mac_control=\(appState.accessibilityAuthorized) lastApp=\(appState.axSnapshot.lastExternalApp?.localizedName ?? "none")"
+            )
+
             var payload: [String: Any] = [
                 "request_id": requestID,
                 "voice": appState.activeVoiceID,
@@ -495,8 +518,12 @@ final class VoiceController {
                 "stt_language": appState.selectedSTTLanguage,
                 "stt_delay_ms": appState.selectedSTTDelayMs,
                 "system_prompt": appState.systemPrompt,
-                "enable_tools": appState.mcpToolsEnabled
+                "enable_tools": appState.mcpToolsEnabled,
+                "enable_mac_control": appState.accessibilityAuthorized
             ]
+            if let screenContext, !screenContext.isEmpty {
+                payload["screen_context"] = screenContext
+            }
             if let audioB64 { payload["audio_b64"] = audioB64 }
             if let text { payload["text"] = text }
 
@@ -565,6 +592,31 @@ final class VoiceController {
                         }
                         appState.orbState = .toolCall
                         self.sidecar.appendLog("MCP call: \(name) (\(server)) \(argsSummary)")
+
+                    case "mac_action":
+                        let callID = obj["id"] as? String ?? ""
+                        let name = obj["name"] as? String ?? ""
+                        let argsDict = obj["arguments"] as? [String: Any] ?? [:]
+                        self.sidecar.appendLog("mac_action received: \(name) args=\(argsDict) id=\(callID)")
+                        self.audioEngine.stopPlayback(fadeMs: 30)
+                        let (resultText, isError) = await appState.executeMacTool(name: name, arguments: argsDict)
+                        self.sidecar.appendLog("mac_action executed: \(name) ok=\(!isError) result=\(String(resultText.prefix(120)))")
+                        let payload: [String: Any] = [
+                            "result": resultText,
+                            "is_error": isError
+                        ]
+                        if let body = try? JSONSerialization.data(withJSONObject: payload),
+                           let req = self.sidecar.authorizedRequest(path: "/v1/mac/result/\(callID)", method: "POST", body: body, timeout: 10) {
+                            do {
+                                let (_, postResp) = try await URLSession.shared.data(for: req)
+                                let code = (postResp as? HTTPURLResponse)?.statusCode ?? -1
+                                self.sidecar.appendLog("mac_action result POST \(callID) -> HTTP \(code)")
+                            } catch {
+                                self.sidecar.appendLog("mac_action result POST failed \(callID): \(error.localizedDescription)")
+                            }
+                        } else {
+                            self.sidecar.appendLog("mac_action result POST skipped (invalid request) id=\(callID)")
+                        }
 
                     case "tool_result":
                         let callID = obj["id"] as? String ?? ""
